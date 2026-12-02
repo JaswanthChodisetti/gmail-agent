@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Header, Body, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, status, Header, Body, UploadFile, File, Request, Query
 from sqlalchemy.orm import Session
 from typing import Optional, List
 import json
@@ -6,7 +6,7 @@ import logging
 import os
 from datetime import datetime
 
-from .database import get_session, Email, Deadline, Company, AuditLog, FailedEmail, ApplicationChannel, StudentProfile, StudentApplication, Opportunity, RECRUITMENT_STAGES
+from .database import get_session, Email, Deadline, Company, AuditLog, FailedEmail, ApplicationChannel, StudentProfile, StudentApplication, Opportunity, RECRUITMENT_STAGES, Notification
 from shared.models import (
     Priority,
     EmailStatus,
@@ -202,33 +202,21 @@ async def google_oauth_callback(
     refresh_token = tokens.get("refresh_token")
     expires_in = tokens.get("expires_in", 3600)
 
-    # Store tokens encrypted in database
-    from cryptography.fernet import Fernet
-    enc_key = os.getenv("ENCRYPTION_KEY")
-    if not enc_key:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="ENCRYPTION_KEY not configured"
-        )
-    f = Fernet(enc_key.encode())
-
-    # Store access token
-    access_encrypted = f.encrypt(access_token.encode()).decode()
+    # Store tokens encrypted in database via SettingsModel.value setter
     access_setting = db.query(SettingsModel).filter(SettingsModel.key == "google_access_token").first()
     if access_setting:
-        access_setting.value_encrypted = access_encrypted
+        access_setting.value = access_token
     else:
-        access_setting = SettingsModel(key="google_access_token", value_encrypted=access_encrypted, value_type="oauth_token")
+        access_setting = SettingsModel(key="google_access_token", value=access_token)
         db.add(access_setting)
 
     # Store refresh token (long-lived)
     if refresh_token:
-        refresh_encrypted = f.encrypt(refresh_token.encode()).decode()
         refresh_setting = db.query(SettingsModel).filter(SettingsModel.key == "google_refresh_token").first()
         if refresh_setting:
-            refresh_setting.value_encrypted = refresh_encrypted
+            refresh_setting.value = refresh_token
         else:
-            refresh_setting = SettingsModel(key="google_refresh_token", value_encrypted=refresh_encrypted, value_type="oauth_token")
+            refresh_setting = SettingsModel(key="google_refresh_token", value=refresh_token)
             db.add(refresh_setting)
 
     db.commit()
@@ -304,13 +292,12 @@ async def google_oauth_refresh(db: Session = Depends(get_session)):
         tokens = response.json()
         new_access_token = tokens.get("access_token")
 
-        # Store new access token
-        access_encrypted = f.encrypt(new_access_token.encode()).decode()
+        # Store new access token via .value setter
         access_setting = db.query(SettingsModel).filter(SettingsModel.key == "google_access_token").first()
         if access_setting:
-            access_setting.value_encrypted = access_encrypted
+            access_setting.value = new_access_token
         else:
-            access_setting = SettingsModel(key="google_access_token", value_encrypted=access_encrypted, value_type="oauth_token")
+            access_setting = SettingsModel(key="google_access_token", value=new_access_token)
             db.add(access_setting)
 
         db.commit()
@@ -555,29 +542,78 @@ async def retry_dead_letter(
     db: Session = Depends(get_session),
 ) -> dict:
     """Admin retry endpoint for dead letter queue - per findings d20, d22."""
+    from backend.scheduler import poll_gmail_service
     failed = db.query(FailedEmail).filter(FailedEmail.id == failed_id).first()
     if not failed:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Dead letter entry with id {failed_id} not found",
         )
-    if failed.retry_count >= failed.max_retries:
+    email = db.query(Email).filter(Email.id == failed.email_id).first() if failed.email_id else None
+    if not email:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed entry {failed_id} has reached max retries ({failed.max_retries})",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Associated email not found"
         )
+    now = datetime.utcnow()
+    failed.last_retry_at = now
+    failed.recovery_action = "retry_attempted"
     failed.retry_count += 1
+    failed.moved_at = now
+    email.status = EmailStatus.NEW.value
     db.commit()
-    email = db.query(Email).filter(Email.id == failed.email_id).first()
-    if email:
-        email.status = EmailStatus.PROCESSING.value
-        db.add(email)
-        db.commit()
+    # Schedule a one-shot async reprocess via APScheduler so we don't block the API
+    try:
+        from backend.scheduler import create_scheduler, TASK_REGISTRY
+        sched = create_scheduler()
+        if sched.running:
+            from apscheduler.triggers.date import DateTrigger
+            from datetime import timezone
+            run_at = datetime.now(timezone.utc) + timedelta(seconds=2)
+            sched.add_job(
+                _reprocess_email_from_dlq,
+                DateTrigger(run_date=run_at.astimezone().replace(tzinfo=None)),
+                args=[failed.email_id, failed.id],
+                id=f"dlq_retry_{failed_id}",
+                replace_existing=True,
+            )
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"Failed to schedule DLQ reprocess: {e}")
     return {
         "id": failed.id,
+        "email_id": failed.email_id,
         "new_retry_count": failed.retry_count,
-        "status": "reprocessing",
+        "status": "scheduled_reprocess",
+        "message": "Email will be reprocessed shortly by the scheduler",
     }
+
+
+async def _reprocess_email_from_dlq(email_id: int, failed_id: int) -> None:
+    """Background task: reloads an email record and re-runs the full processor pipeline."""
+    from backend.database import get_session, FailedEmail, Email
+    session = get_session()
+    try:
+        email = session.query(Email).filter(Email.id == email_id).first()
+        if not email:
+            return
+        from scripts.email_processor import EmailProcessor
+        proc = EmailProcessor()
+        await proc.process_email({
+            "id": email.gmail_message_id,
+            "subject": email.subject,
+            "body_preview": email.body_preview,
+            "sender": email.sender,
+            "received_at": email.received_at.isoformat() if email.received_at else None,
+        }, session)
+        dlq = session.query(FailedEmail).filter(FailedEmail.id == failed_id).first()
+        if dlq:
+            session.delete(dlq)
+            session.commit()
+    except Exception as exc:
+        logging.getLogger(__name__).error(f"DLQ reprocess of email {email_id} failed: {exc}")
+        raise
+    finally:
+        session.close()
 
 # ============================
 # Digest endpoints
@@ -1959,32 +1995,21 @@ async def personal_gmail_oauth_callback(
     access_token = tokens.get("access_token")
     refresh_token = tokens.get("refresh_token")
 
-    # Store tokens encrypted in database with personal_ prefix
-    enc_key = os.getenv("ENCRYPTION_KEY")
-    if not enc_key:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="ENCRYPTION_KEY not configured"
-        )
-    f = Fernet(enc_key.encode())
-
-    # Store personal Gmail tokens
+    # Store tokens encrypted in database with personal_ prefix via .value setter
     if access_token:
-        access_encrypted = f.encrypt(access_token.encode()).decode()
         access_setting = db.query(SettingsModel).filter(SettingsModel.key == "personal_gmail_access_token").first()
         if access_setting:
-            access_setting.value_encrypted = access_encrypted
+            access_setting.value = access_token
         else:
-            access_setting = SettingsModel(key="personal_gmail_access_token", value_encrypted=access_encrypted, value_type="oauth_token")
+            access_setting = SettingsModel(key="personal_gmail_access_token", value=access_token)
             db.add(access_setting)
 
     if refresh_token:
-        refresh_encrypted = f.encrypt(refresh_token.encode()).decode()
         refresh_setting = db.query(SettingsModel).filter(SettingsModel.key == "personal_gmail_refresh_token").first()
         if refresh_setting:
-            refresh_setting.value_encrypted = refresh_encrypted
+            refresh_setting.value = refresh_token
         else:
-            refresh_setting = SettingsModel(key="personal_gmail_refresh_token", value_encrypted=refresh_encrypted, value_type="oauth_token")
+            refresh_setting = SettingsModel(key="personal_gmail_refresh_token", value=refresh_token)
             db.add(refresh_setting)
 
     db.commit()
@@ -2130,3 +2155,62 @@ async def personal_gmail_oauth_status(db: Session = Depends(get_session)):
         "has_refresh_token": has_refresh,
         "access_token_valid": token_valid,
     }
+
+
+# ============================
+# Phase E - Backup & Restore (d26)
+# ============================
+
+@router.post("/admin/backup", dependencies=[Depends(get_api_key)])
+async def create_database_backup(
+    request: Request,
+    db: Session = Depends(get_session),
+) -> dict:
+    """Create a database backup."""
+    from .backup_service import create_backup
+
+    try:
+        result = create_backup()
+        return {"success": True, "backup": result}
+    except Exception as e:
+        logger.error(f"Backup creation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/admin/backups", dependencies=[Depends(get_api_key)])
+async def list_backups(
+    request: Request,
+    db: Session = Depends(get_session),
+) -> dict:
+    """List available backups with metadata."""
+    from .backup_service import list_backups, get_backup_stats
+
+    backups = list_backups()
+    stats = get_backup_stats()
+    return {
+        "backups": backups,
+        "stats": stats,
+        "total": len(backups),
+    }
+
+
+@router.post("/admin/restore", dependencies=[Depends(get_api_key)])
+async def restore_database_backup(
+    request: Request,
+    backup_path: str = Query(..., description="Path to backup file"),
+    verify: bool = Query(True, description="Verify backup before restoring"),
+    db: Session = Depends(get_session),
+) -> dict:
+    """Restore database from a backup file."""
+    from .backup_service import restore_backup
+
+    try:
+        result = restore_backup(backup_path=backup_path, verify=verify)
+        return {"success": True, "restore": result}
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Restore failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
