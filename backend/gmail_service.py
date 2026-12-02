@@ -1,9 +1,9 @@
 """Gmail service for OAuth 2.0 authentication and email fetching."""
 
 import asyncio
-import os
 import json
-import pickle
+import logging
+import os
 from datetime import datetime, timedelta
 
 from googleapiclient.discovery import build
@@ -11,13 +11,18 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 
-from .shared.models import (
+logger = logging.getLogger(__name__)
+
+from shared.models import (
     Priority,
     EmailStatus,
     EmailCategory,
     ErrorCode,
     ERROR_CODES,
 )
+
+# Token encryption utilities - import from scripts
+from scripts.gmail_oauth import load_token_encrypted, store_token_encrypted
 
 
 # If modifying these scopes, delete the file token.json
@@ -42,10 +47,11 @@ class GmailService:
         """Authenticate with Gmail using OAuth 2.0 flow."""
         from googleapiclient.discovery import build
 
-        # Load existing token if available
-        if os.path.exists(TOKEN_PATH):
-            with open(TOKEN_PATH, "rb") as token:
-                self.creds = pickle.load(token)
+        # Try to load existing encrypted token
+        token_path = os.getenv("GMAIL_TOKEN_PATH", "./token.json")
+        key_path = os.getenv("ENCRYPTION_KEY_PATH", "./.enc_key")
+
+        self.creds = load_token_encrypted(token_path, key_path)
 
         # If there are no (valid) credentials, let the user log in.
         if not self.creds or not self.creds.valid:
@@ -65,9 +71,8 @@ class GmailService:
                 )
                 self.creds = flow.run_local_server(port=0)
 
-            # Save credentials for the next run
-            with open(TOKEN_PATH, "wb") as token:
-                pickle.dump(self.creds, token)
+                # Store credentials encrypted for the next run
+                store_token_encrypted(self.creds, key_path, token_path)
 
         # Build the Gmail service
         self.service = build("gmail", "v1", credentials=self.creds)
@@ -86,7 +91,15 @@ class GmailService:
             result = (
                 self.service.users()
                 .messages()
-                .list(userId="me", maxResults=max_results)
+                .list(
+                    userId="me",
+                    maxResults=max_results,
+                    q=(
+                        "placement OR drive OR interview OR eligibility OR "
+                        "assessment OR internship OR hiring OR recruiter OR "
+                        "offer letter OR appointment OR campus OR selection"
+                    ),
+                )
                 .execute()
             )
             messages = result.get("messages", [])
@@ -118,7 +131,7 @@ class GmailService:
 
         except Exception as e:
             # Log error with error code
-            print(f"[{ErrorCode.GMAIL_FETCH_001.code}] Gmail fetch error: {e}")
+            logger.error(f"[{ErrorCode.GMAIL_FETCH_001.code}] Gmail fetch error: {e}")
             raise
 
     def _extract_body_preview(self, msg_data: dict) -> str:

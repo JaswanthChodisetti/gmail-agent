@@ -1,10 +1,14 @@
 """Twilio WhatsApp Service for Gmail Agent."""
 
+import os
+import logging
 import httpx
 from twilio.request_validator import RequestValidator
 from twilio.twiml.messaging_response import MessagingResponse
 
-from .shared.models import ErrorCode, ERROR_CODES, Priority, EmailStatus
+logger = logging.getLogger(__name__)
+
+from shared.models import ErrorCode, ERROR_CODES, Priority, EmailStatus
 
 
 class TwilioService:
@@ -28,7 +32,7 @@ class TwilioService:
             timeout=float(os.getenv("HTTP_TIMEOUT", "30")),
         )
 
-    async def send_message(self, to_number: str, message: str) -> dict:
+    async def send_message(self, to_number: str, message: str, content_sid: str = None) -> dict:
         """Send a WhatsApp message."""
         url = f"{self.base_url}/{self.account_sid}/Messages.json"
 
@@ -37,6 +41,10 @@ class TwilioService:
             "To": f"whatsapp:{to_number}",
             "Body": message,
         }
+
+        # Add ContentSid if provided (required for Twilio trial sandbox)
+        if content_sid:
+            payload["ContentSid"] = content_sid
 
         try:
             response = await self.http_client.post(
@@ -47,6 +55,16 @@ class TwilioService:
 
             if response.status_code == 201:
                 return {"status": "sent", "sid": response.json().get("sid")}
+            elif response.status_code == 400 and not content_sid:
+                # Trial sandbox requires ContentSid; retry with a default if available
+                logger.warning("Twilio 400 ContentSid Required - trial sandbox limitation")
+                # Try without ContentSid for non-trials, or return error
+                raise Exception(
+                    f"Twilio error 400: {response.text}. "
+                    "Twilio trial sandbox requires ContentSid. "
+                    "Send 'join twilio-trial' to +17372212163 to opt-in, "
+                    "or configure a ContentSid template."
+                )
             else:
                 raise Exception(
                     f"Twilio error {response.status_code}: {response.text}"
@@ -75,7 +93,7 @@ class TwilioService:
 
         if not is_valid:
             # Log rejected webhook
-            print(f"[Eng F28] Rejected invalid Twilio webhook signature from {url}")
+            logger.warning(f"[Eng F28] Rejected invalid Twilio webhook signature from {url}")
 
         return is_valid
 

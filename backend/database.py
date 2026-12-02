@@ -8,20 +8,36 @@ from sqlalchemy import (
     DateTime,
     Boolean,
     Text,
+    Float,
     ForeignKey,
     Index,
     UniqueConstraint,
 )
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship, sessionmaker
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, Enum as SqlEnum
 import threading
+import os
 
 Base = declarative_base()
 
 
+# Recruitment stage tracking (Phase 5 & 7)
+RECRUITMENT_STAGES = [
+    "ANNOUNCED",
+    "REGISTRATION_OPEN",
+    "PPT_SCHEDULED",
+    "ASSESSMENT_SCHEDULED",
+    "SHORTLIST_RELEASED",
+    "INTERVIEW_SCHEDULED",
+    "RESULT_ANNOUNCED",
+    "OFFER_RECEIVED",
+    "JOINING_PENDING",
+]
+
+
 # Email model - merged from Email and PlacementEmail per finding d29
-class Email(BaseModel as Base):
+class Email(Base):
     """Merged Email model with classification, extracted data, priority, and status."""
 
     __tablename__ = "emails"
@@ -38,12 +54,32 @@ class Email(BaseModel as Base):
     extracted_data = Column(Text, nullable=True)  # JSON string - structured fields
     priority = Column(String, nullable=True)  # CRITICAL/HIGH/MEDIUM/LOW/INFO
     status = Column(String, default="NEW")  # NEW, PROCESSING, CLASSIFIED, etc.
-    company_id = Column(Integer, nullable=True, index=True)
+    company_id = Column(Integer, ForeignKey("companies.id"), nullable=True, index=True)
     deadline_date = Column(DateTime, nullable=True, index=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(
-        DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
     )
+
+    # Relationship to Company
+    company = relationship("Company", back_populates="emails")
+
+    # Relationship to Deadline records
+    deadlines = relationship("Deadline", back_populates="email", cascade="all, delete-orphan")
+
+    # Relationship to ApplicationChannel records
+    application_channels = relationship(
+        "ApplicationChannel", back_populates="email", cascade="all, delete-orphan"
+    )
+
+    # Relationship to FailedEmail records (dead letter queue)
+    failed_entry = relationship("FailedEmail", back_populates="email", cascade="all, delete-orphan")
+
+    # Phase 7: Recruitment stage tracking
+    recruitment_stage = Column(String, nullable=True, index=True)  # ANNOUNCED, REGISTRATION_OPEN, etc.
+
+    # Phase 8: Personal Gmail Integration - source tracking
+    email_source = Column(String, nullable=False, default="college", index=True)  # "college" or "personal"
 
     __table_args__ = (
         UniqueConstraint("gmail_message_id", name="uix_gmail_message_id"),
@@ -52,6 +88,8 @@ class Email(BaseModel as Base):
         Index("ix_emails_processed_at", "updated_at"),
         Index("ix_emails_company_id", "company_id"),
         Index("ix_emails_status", "status"),
+        Index("ix_emails_recruitment_stage", "recruitment_stage"),
+        Index("ix_emails_source", "email_source"),
     )
 
 
@@ -66,7 +104,7 @@ class Deadline(Base):
     title = Column(String, nullable=False)
     deadline = Column(DateTime, nullable=False)
     description = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
     met = Column(Boolean, default=False)
 
     email = relationship("Email", back_populates="deadlines")
@@ -82,7 +120,7 @@ class Company(Base):
     name = Column(String, unique=True, nullable=False)
     description = Column(Text, nullable=True)
     website = Column(String, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
     emails = relationship("Email", back_populates="company")
 
@@ -94,13 +132,13 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
 
     id = Column(Integer, primary_key=True, index=True)
-    timestamp = Column(DateTime, default=datetime.datetime.utcnow)
+    timestamp = Column(DateTime, default=datetime.utcnow)
     user_id = Column(String, nullable=True)  # System or user identifier
     action = Column(String, nullable=False)  # e.g., "settings_put", "email_reprocess"
     old_value = Column(Text, nullable=True)
     new_value = Column(Text, nullable=True)
     resource_id = Column(Integer, nullable=True)  # Affected email/resource ID
-    resource_type = Column(String, length=50, nullable=True)  # e.g., "email", "settings"
+    resource_type = Column(String(50), nullable=True)  # e.g., "email", "settings"
 
 
 # Failed emails / dead letter queue - per findings d20/d22
@@ -114,13 +152,147 @@ class FailedEmail(Base):
     error = Column(Text, nullable=False)
     retry_count = Column(Integer, default=0)
     max_retries = Column(Integer, default=3)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
     moved_at = Column(DateTime, nullable=True)
 
     email = relationship("Email", back_populates="failed_entry")
 
 
+# Application channel tracking per opportunity - per finding d31
+class ApplicationChannel(Base):
+    """Tracks application channel status for each opportunity.
+
+    Stores mandatory/optional channel status, user confirmation,
+    and reminder scheduling for each application platform.
+    """
+
+    __tablename__ = "application_channels"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email_id = Column(Integer, ForeignKey("emails.id"), nullable=False, index=True)
+    channel_type = Column(String, nullable=False)  # "neopat", "company_portal", "email", etc.
+    platform_name = Column(String, nullable=True)  # Human-readable platform name
+    application_url = Column(String, nullable=True)  # URL for application
+    is_mandatory = Column(Boolean, default=True, nullable=False)
+    status = Column(String, default="pending")  # pending / applied / completed
+    confirmation_timestamp = Column(DateTime, nullable=True)
+    reminder_date = Column(DateTime, nullable=True)  # When reminder was set
+    reminder_time = Column(String, nullable=True)  # e.g., "09:00", "14:30"
+    reminder_advance_minutes = Column(Integer, nullable=True) # e.g., 4320 (3 days)
+    notes = Column(Text, nullable=True)  # e.g., "user reason: not listed"
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    email = relationship("Email", back_populates="application_channels")
+
+
+# ============================
+# Student Profile Model (Phase 3)
+# ============================
+
+class StudentProfile(Base):
+    """Student profile for tracking eligibility and preferences."""
+
+    __tablename__ = "student_profiles"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+    email = Column(String, unique=True, index=True, nullable=False)
+    roll_number = Column(String, unique=True, index=True, nullable=True)
+    branch = Column(String, nullable=True)  # e.g., CSE, ECE, MECH
+    graduation_year = Column(Integer, nullable=True)  # Expected graduation year
+    batch = Column(String, nullable=True)  # e.g., "2027", "BATCH-2027"
+    skills = Column(Text, nullable=True)  # JSON text of skill list
+    gpa = Column(Float, nullable=True)
+    backlogs = Column(Integer, default=0)
+    preferred_roles = Column(Text, nullable=True)  # JSON text of role preferences
+    preferred_locations = Column(Text, nullable=True)  # JSON text of location preferences
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    # Relationship to emails where this student applied
+    applications = relationship(
+        "StudentApplication", back_populates="student", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        Index("ix_student_profiles_graduation_year", "graduation_year"),
+        Index("ix_student_profiles_branch", "branch"),
+        Index("ix_student_profiles_is_active", "is_active"),
+    )
+
+
+class StudentApplication(Base):
+    """Links student profiles to processed emails/opportunities."""
+
+    __tablename__ = "student_applications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("student_profiles.id"), nullable=False, index=True)
+    email_id = Column(Integer, ForeignKey("emails.id"), nullable=False, index=True)
+    # Phase 7: Application status using recruitment stages
+    application_status = Column(String, default="ANNOUNCED")  # ANNOUNCED, REGISTRATION_OPEN, PPT_SCHEDULED, etc.
+    applied_at = Column(DateTime, nullable=True)
+    shortlisted_at = Column(DateTime, nullable=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    student = relationship("StudentProfile", back_populates="applications")
+    email = relationship("Email", backref="student_applications")
+
+    __table_args__ = (
+        UniqueConstraint("student_id", "email_id", name="uix_student_email"),
+        Index("ix_student_applications_status", "application_status"),
+        Index("ix_student_applications_created_at", "created_at"),
+    )
+
+
+# Phase 4: Opportunity model (links emails to specific opportunities)
+class Opportunity(Base):
+    """Opportunity tracked through the recruitment lifecycle."""
+
+    __tablename__ = "opportunities"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email_id = Column(Integer, ForeignKey("emails.id"), nullable=True, index=True)
+    company_id = Column(Integer, ForeignKey("companies.id"), nullable=True, index=True)
+    # Phase 7: Current stage in recruitment lifecycle
+    stage = Column(String, default="ANNOUNCED", index=True)
+    # Opportunity metadata
+    role_title = Column(String, nullable=True)
+    location = Column(String, nullable=True)
+    ctc = Column(String, nullable=True)  # Currency/amount
+    deadline = Column(DateTime, nullable=True)
+    registration_start = Column(DateTime, nullable=True)
+    assessment_link = Column(String, nullable=True)
+    # Phase 6: Shortlist tracking
+    shortlist_count = Column(Integer, default=0)
+    # Tracking
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    email = relationship("Email", backref="opportunities")
+    company = relationship("Company")
+
+    __table_args__ = (
+        Index("ix_opportunities_stage", "stage"),
+        Index("ix_opportunities_company", "company_id"),
+        Index("ix_opportunities_deadline", "deadline"),
+    )
+
+
 # Settings model - per finding d31 (encrypted sensitive values)
+def _get_encryption_key():
+    """Get encryption key from environment."""
+    return os.getenv("ENCRYPTION_KEY")
+
+
 class SettingsModel(Base):
     """Application settings stored in database with encryption for sensitive values."""
 
@@ -130,33 +302,73 @@ class SettingsModel(Base):
     key = Column(String, unique=True, nullable=False)
     value_encrypted = Column(Text, nullable=True)  # Encrypted value
     value_type = Column(String, nullable=True)  # e.g., "oauth_token", "api_key"
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(
-        DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
     )
 
     @property
     def value(self):
         """Decrypt and return the value (transparent decryption on access)."""
-        if self.value_encrypted and self.encryption_key:
-            from cryptography.fernet import Fernet
-            f = Fernet(self.encryption_key.encode())
-            return f.decrypt(self.value_encrypted.encode()).decode()
+        if self.value_encrypted:
+            key = _get_encryption_key()
+            if key:
+                from cryptography.fernet import Fernet
+                f = Fernet(key.encode())
+                return f.decrypt(self.value_encrypted.encode()).decode()
         return None
 
     @value.setter
     def value(self, new_value):
         """Encrypt value on set and store."""
         from cryptography.fernet import Fernet
-        f = Fernet(self.encryption_key.encode())
-        self.value_encrypted = f.encrypt(new_value.encode()).decode()
-        self.value_type = "oauth_token"  # or "api_key"
+        key = _get_encryption_key()
+        if key:
+            f = Fernet(key.encode())
+            self.value_encrypted = f.encrypt(new_value.encode()).decode()
+            self.value_type = "oauth_token"  # or "api_key"
+
+
+# ============================
+# Scheduled Job Model (Phase C)
+# ============================
+
+class ScheduledJob(Base):
+    """Persistent job tracking for the background scheduler.
+
+    Supports:
+      - SQLite-compatible concurrency protection via status locking
+      - Misfire detection and recovery on startup
+      - Overlap prevention (no duplicate running jobs)
+      - Exponential backoff retry policy
+    """
+
+    __tablename__ = "scheduled_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    job_id = Column(String, unique=True, nullable=False, index=True)  # APScheduler job ID
+    task_name = Column(String, nullable=False)  # e.g., "poll_gmail", "daily_digest"
+    status = Column(String, default="pending", nullable=False)  # pending / running / success / failed
+    next_run_at = Column(DateTime, nullable=True, index=True)  # When job is scheduled for
+    last_run_at = Column(DateTime, nullable=True)
+    last_status = Column(String, nullable=True)  # success / failed
+    last_error = Column(Text, nullable=True)
+    run_count = Column(Integer, default=0)
+    failure_count = Column(Integer, default=0)
+    max_retries = Column(Integer, default=3)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        Index("ix_scheduled_jobs_status", "status"),
+        Index("ix_scheduled_jobs_next_run", "next_run_at"),
+        UniqueConstraint("job_id", name="uix_job_id"),
+    )
 
 
 # Engine and session configuration
 _engine = None
 _engine_lock = threading.Lock()
-_local = threading.local()
 
 
 def get_engine():
@@ -195,4 +407,8 @@ def get_session():
 def init_db():
     """Initialize database tables."""
     engine = get_engine()
-    Base.metadata.create_all(bind=engine)
+    # Use checkfirst to avoid "already exists" errors on re-initialization
+    try:
+        Base.metadata.create_all(bind=engine, checkfirst=True)
+    except Exception:
+        pass  # Tables may already exist from previous runs
