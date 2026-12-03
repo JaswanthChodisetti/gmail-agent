@@ -224,7 +224,6 @@ class StudentProfileUpdate(BaseModel):
 class StudentApplicationCreate(BaseModel):
     """Link a student to an email/opportunity."""
 
-    student_id: int
     email_id: int
     application_status: str = Field(default="interested", pattern=r'^(interested|applied|rejected|shortlisted|offer_received)$')
     notes: Optional[str] = None

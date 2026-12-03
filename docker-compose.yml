@@ -1,0 +1,89 @@
+version: '3.8'
+
+services:
+  gmail-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gmail-agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # Environment file with secrets
+      - ENV_FILE=/run/secrets/.env
+    env_file:
+      - .env
+    volumes:
+      - gmail_agent_data:/app/data
+      - gmail_agent_backups:/app/backups
+      - gmail_agent_logs:/app/logs
+      - ./gmail_agent.db:/app/gmail_agent.db:rw
+      - ./token.json:/app/token.json:rw
+      - ./.enc_key:/app/.enc_key:rw
+    secrets:
+      - .env
+      - token.json
+      - .enc_key
+      - credentials.json
+      - gmail_agent_db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    read_only: false  # Need write access for database and logs
+    tmpfs:
+      - /tmp
+
+  redis:
+    image: redis:7-alpine
+    container_name: gmail-agent-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: gmail-agent-watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: --interval 3600 --cleanup
+    depends_on:
+      - gmail-agent
+
+volumes:
+  gmail_agent_data:
+    driver: local
+  gmail_agent_backups:
+    driver: local
+  gmail_agent_logs:
+    driver: local
+  redis_data:
+    driver: local
+
+secrets:
+  .env:
+    file: .env
+  token.json:
+    file: token.json
+  .enc_key:
+    file: .enc_key
+  credentials.json:
+    file: credentials.json
+  gmail_agent_db:
+    file: gmail_agent.db

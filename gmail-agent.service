@@ -1,0 +1,66 @@
+[Unit]
+Description=Gmail Agent - AI Placement Mail Intelligence System
+Documentation=https://github.com/Jaswanth25/gmail-agent
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=gmailagent
+Group=gmailagent
+WorkingDirectory=/opt/gmail-agent
+
+# Environment
+EnvironmentFile=/opt/gmail-agent/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# Executable
+ExecStart=/opt/gmail-agent/.venv/bin/uvicorn main:app \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --workers 4 \
+    --log-level info
+
+# Graceful shutdown
+ExecStop=/opt/gmail-agent/.venv/bin/python -c "import requests; requests.post('http://localhost:8000/api/shutdown')"
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Restart policy
+Restart=always
+RestartSec=10
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+MemoryHigh=1G
+MemoryMax=2G
+CPUQuota=200%
+
+# Standard output/error to journal
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=gmail-agent
+
+# Watchdog (requires /health endpoint)
+WatchdogSec=60
+
+# Timeout settings
+TimeoutStartSec=120
+TimeoutStopSec=30
+TimeoutAbortSec=15
+
+[Install]
+WantedBy=multi-user.target
