@@ -1,0 +1,78 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Environment and secrets
+.env
+.enc_key
+token.json
+personal_token.json
+credentials.json
+personal_credentials.json
+client_secret_*.json*
+
+# Database
+*.db
+*.db.sqlite3
+*.db.gz
+*.db-journal
+*-journal
+
+# Logs
+logs/
+*.log
+
+# Backups
+backups/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/package-lock.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Cloudflare tunnel (if used)
+cloudflared
+cloudflared.exe
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+*:Zone.Identifier
+
+# Generated tool output
+graphify-out/
+
+# Personal data
+agent for gmail/
+
+# Frontend dev servers / caches
+frontend/.vite/
+
+# Coverage
+htmlcov/
+.coverage
+coverage.xml
