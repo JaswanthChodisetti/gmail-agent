@@ -787,8 +787,7 @@ async def set_reminder(
     ).first()
 
     if not channel:
-        from shared.models import ApplicationChannel as ACModel
-        channel = ACModel(email_id=email_id)
+        channel = ApplicationChannel(email_id=email_id, channel_type="email")
         db.add(channel)
 
     # Get the advance time offset

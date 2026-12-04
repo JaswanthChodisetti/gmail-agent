@@ -51,12 +51,35 @@ MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "2"))
 JOB_TIMEOUT_SECONDS = int(os.getenv("JOB_TIMEOUT_SECONDS", "300"))
 DEFAULT_MAX_RETRIES = int(os.getenv("DEFAULT_MAX_RETRIES", "3"))
 RETRY_BASE_DELAY_SECONDS = int(os.getenv("RETRY_BASE_DELAY_SECONDS", "5"))
+MISFIRE_GAP_LIMIT = int(os.getenv("MISFIRE_GAP_LIMIT", "3600"))  # Max gap to consider misfired (seconds)
 
 
 # ─── Scheduler State ───────────────────────────────────────────────────────────
 
 _scheduler: Optional[AsyncIOScheduler] = None
 _job_status_store: dict[str, str] = {}  # In-memory lock: job_id -> "running"/"idle"
+
+
+def calculate_next_retry_delay(attempt: int, base_seconds: int = None) -> int:
+    """Calculate exponential backoff delay for retry attempt.
+
+    Args:
+        attempt: The attempt number (1-indexed). Must be >= 1.
+        base_seconds: Base delay in seconds. Defaults to RETRY_BASE_DELAY_SECONDS env var or 5.
+
+    Returns:
+        Delay in seconds for the given attempt.
+
+    Example:
+        calculate_next_retry_delay(1) -> 5
+        calculate_next_retry_delay(2) -> 10
+        calculate_next_retry_delay(3) -> 20
+        calculate_next_retry_delay(4) -> 40
+    """
+    if attempt < 1:
+        raise ValueError("attempt must be >= 1")
+    base = base_seconds or RETRY_BASE_DELAY_SECONDS
+    return base * (2 ** (attempt - 1))
 
 
 def _get_lock(job_id: str) -> bool:
@@ -316,6 +339,83 @@ async def process_email_notifications() -> None:
         raise
 
 
+# ─── Reminder Scheduling Functions (Phase G) ────────────────────────────────
+
+
+def schedule_reminder(
+    email_id: str,
+    placement_company: str,
+    student_id: str,
+    deadline: str,
+    reminder_before_hours: int = 24,
+    channel: str = "email",
+    reminder_time: Optional[str] = None,
+) -> dict[str, Any]:
+    """Schedule a reminder job for a placement opportunity.
+
+    Args:
+        email_id: ID of the placement email
+        placement_company: Name of the company
+        student_id: Student identifier
+        deadline: ISO format deadline string
+        reminder_before_hours: Hours before deadline to remind
+        channel: Reminder channel (email, whatsapp, sms)
+        reminder_time: Optional specific time for reminder
+
+    Returns:
+        dict with job information including scheduled_time and status
+    """
+    # Parse deadline
+    if isinstance(deadline, str):
+        deadline_dt = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
+    else:
+        deadline_dt = deadline
+
+    # Calculate reminder time
+    reminder_time_dt = deadline_dt - timedelta(hours=reminder_before_hours)
+
+    # Create job data
+    job_data = {
+        "email_id": email_id,
+        "placement_company": placement_company,
+        "student_id": student_id,
+        "deadline": deadline_dt.isoformat(),
+        "reminder_before_hours": reminder_before_hours,
+        "channel": channel,
+        "scheduled_time": reminder_time_dt.isoformat(),
+        "status": "pending",
+    }
+
+    return job_data
+
+
+def _create_scheduled_job(job_data: dict[str, Any]) -> dict[str, Any]:
+    """Create a scheduled job record for reminder dispatch.
+
+    Args:
+        job_data: Dictionary containing job parameters
+
+    Returns:
+        dict with job_id, scheduled_time, status, and parameters
+    """
+    job = {
+        "email_id": job_data.get("email_id"),
+        "placement_company": job_data.get("placement_company"),
+        "student_id": job_data.get("student_id"),
+        "deadline": job_data.get("deadline"),
+        "reminder_before_hours": job_data.get("reminder_before_hours", 24),
+        "channel": job_data.get("channel", "email"),
+        "scheduled_time": job_data.get("scheduled_time"),
+        "status": "pending",
+    }
+
+    # Generate unique job id
+    import uuid
+    job["job_id"] = str(uuid.uuid4())
+
+    return job
+
+
 # ─── Task Registry ─────────────────────────────────────────────────────────────
 
 TASK_REGISTRY: dict[str, dict[str, Any]] = {
@@ -475,6 +575,15 @@ async def _recover_failed_jobs() -> None:
 
 # ─── Status API ────────────────────────────────────────────────────────────────
 
+def get_scheduler() -> Optional[AsyncIOScheduler]:
+    """Get the current scheduler instance (for testing).
+
+    Returns:
+        The scheduler instance if created, None otherwise
+    """
+    return _scheduler
+
+
 def get_scheduler_status() -> dict[str, Any]:
     """Return current scheduler status for health checks.
 
@@ -541,6 +650,10 @@ __all__ = [
     "reset_scheduler",
     "TASK_REGISTRY",
     "_run_with_retry",
+    "schedule_reminder",
+    "_create_scheduled_job",
+    "calculate_next_retry_delay",
+    "MISFIRE_GAP_LIMIT",
     "poll_gmail_service",
     "send_daily_digest",
     "process_email_notifications",

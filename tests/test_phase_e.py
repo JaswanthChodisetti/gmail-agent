@@ -111,12 +111,14 @@ class TestDeadLetterQueue:
     def test_dlq_persistence(self):
         """Failed emails should persist in failed_emails table."""
         from backend.database import FailedEmail, Email, get_session
+        import uuid
 
         session = get_session()
         try:
+            msg_id = f"test_dlq_msg_{uuid.uuid4().hex[:8]}"
             # Create a test email
             email = Email(
-                gmail_message_id="test_dlq_msg_id",
+                gmail_message_id=msg_id,
                 subject="Test Subject",
                 sender="test@example.com",
                 received_at=datetime.utcnow(),

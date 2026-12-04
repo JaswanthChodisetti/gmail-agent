@@ -54,8 +54,8 @@ class Email(Base):
     extracted_data = Column(Text, nullable=True)  # JSON string - structured fields
     priority = Column(String, nullable=True)  # CRITICAL/HIGH/MEDIUM/LOW/INFO
     status = Column(String, default="NEW")  # NEW, PROCESSING, CLASSIFIED, etc.
-    company_id = Column(Integer, ForeignKey("companies.id"), nullable=True, index=True)
-    deadline_date = Column(DateTime, nullable=True, index=True)
+    company_id = Column(Integer, ForeignKey("companies.id"), nullable=True)
+    deadline_date = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
@@ -76,10 +76,10 @@ class Email(Base):
     failed_entry = relationship("FailedEmail", back_populates="email", cascade="all, delete-orphan")
 
     # Phase 7: Recruitment stage tracking
-    recruitment_stage = Column(String, nullable=True, index=True)  # ANNOUNCED, REGISTRATION_OPEN, etc.
+    recruitment_stage = Column(String, nullable=True)  # ANNOUNCED, REGISTRATION_OPEN, etc.
 
     # Phase 8: Personal Gmail Integration - source tracking
-    email_source = Column(String, nullable=False, default="college", index=True)  # "college" or "personal"
+    email_source = Column(String, nullable=False, default="college")  # "college" or "personal"
 
     __table_args__ = (
         UniqueConstraint("gmail_message_id", name="uix_gmail_message_id"),
@@ -90,6 +90,9 @@ class Email(Base):
         Index("ix_emails_status", "status"),
         Index("ix_emails_recruitment_stage", "recruitment_stage"),
         Index("ix_emails_source", "email_source"),
+        # Composite indexes per d30
+        Index("ix_emails_status_priority", "status", "priority"),
+        Index("ix_emails_source_status", "email_source", "status"),
     )
 
 
@@ -152,10 +155,20 @@ class FailedEmail(Base):
     error = Column(Text, nullable=False)
     retry_count = Column(Integer, default=0)
     max_retries = Column(Integer, default=3)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=True)
     moved_at = Column(DateTime, nullable=True)
+    # Phase E DLQ fields per d20/d22
+    last_retry_at = Column(DateTime, nullable=True)
+    recovery_action = Column(String, nullable=True)
+    # Status field for tracking failed email state
+    status = Column(String, default="pending", nullable=False)  # pending, processing, failed, recovered
 
     email = relationship("Email", back_populates="failed_entry")
+
+    __table_args__ = (
+        Index("ix_failed_emails_status", "status"),
+        Index("ix_failed_emails_created_at", "created_at"),
+    )
 
 
 # Application channel tracking per opportunity - per finding d31
@@ -186,6 +199,41 @@ class ApplicationChannel(Base):
     )
 
     email = relationship("Email", back_populates="application_channels")
+
+
+# Notification model for background notification dispatch - fixes latent import bug in scheduler.py
+class Notification(Base):
+    """Notification records dispatched by the scheduler to external channels."""
+
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email_id = Column(Integer, ForeignKey("emails.id"), nullable=True, index=True)
+    recipient_type = Column(String, nullable=False)  # "student_email", "whatsapp", "browser"
+    recipient_value = Column(String, nullable=False)  # actual address/number
+    channel = Column(String, nullable=False)  # "gmail", "whatsapp", "sms", "push"
+    subject = Column(String, nullable=True)
+    body_preview = Column(Text, nullable=True)
+    status = Column(String, default="pending", nullable=False)  # pending / sent / failed
+    priority = Column(String, nullable=True)  # CRITICAL/HIGH/MEDIUM/LOW
+    error = Column(Text, nullable=True)       # Last send error
+    retry_count = Column(Integer, default=0)
+    max_retries = Column(Integer, default=3)
+    scheduled_at = Column(DateTime, nullable=True)
+    sent_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    email = relationship("Email", backref="notifications")
+
+    __table_args__ = (
+        Index("ix_notifications_status", "status"),
+        Index("ix_notifications_scheduled_at", "scheduled_at"),
+        Index("ix_notifications_channel", "channel"),
+        UniqueConstraint("email_id", "recipient_type", "recipient_value", name="uix_notif_target"),
+    )
 
 
 # ============================
@@ -260,10 +308,10 @@ class Opportunity(Base):
     __tablename__ = "opportunities"
 
     id = Column(Integer, primary_key=True, index=True)
-    email_id = Column(Integer, ForeignKey("emails.id"), nullable=True, index=True)
-    company_id = Column(Integer, ForeignKey("companies.id"), nullable=True, index=True)
+    email_id = Column(Integer, ForeignKey("emails.id"), nullable=True)
+    company_id = Column(Integer, ForeignKey("companies.id"), nullable=True)
     # Phase 7: Current stage in recruitment lifecycle
-    stage = Column(String, default="ANNOUNCED", index=True)
+    stage = Column(String, default="ANNOUNCED")
     # Opportunity metadata
     role_title = Column(String, nullable=True)
     location = Column(String, nullable=True)
@@ -291,6 +339,18 @@ class Opportunity(Base):
 def _get_encryption_key():
     """Get encryption key from environment."""
     return os.getenv("ENCRYPTION_KEY")
+
+
+def _make_fernet():
+    """Create a Fernet cipher for encryption/decryption.
+
+    Required for settings encryption tests per d31.
+    """
+    key = os.getenv("ENCRYPTION_KEY")
+    if not key:
+        raise ValueError("ENCRYPTION_KEY not set")
+    from cryptography.fernet import Fernet
+    return Fernet(key.encode())
 
 
 class SettingsModel(Base):
@@ -323,10 +383,11 @@ class SettingsModel(Base):
         """Encrypt value on set and store."""
         from cryptography.fernet import Fernet
         key = _get_encryption_key()
-        if key:
-            f = Fernet(key.encode())
-            self.value_encrypted = f.encrypt(new_value.encode()).decode()
-            self.value_type = "oauth_token"  # or "api_key"
+        if not key:
+            raise ValueError("ENCRYPTION_KEY not set")
+        f = Fernet(key.encode())
+        self.value_encrypted = f.encrypt(new_value.encode()).decode()
+        self.value_type = "oauth_token"  # or "api_key"
 
 
 # ============================
