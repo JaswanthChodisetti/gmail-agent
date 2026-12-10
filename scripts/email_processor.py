@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 
@@ -22,6 +23,51 @@ from backend.gmail_service import GmailService
 from backend.google_tasks_service import GoogleTasksService
 from backend.google_calendar_service import GoogleCalendarService
 from scripts.keyword_classifier import classify as keyword_classify
+
+
+def _parse_deadline_text(text: Optional[str]) -> Optional[datetime]:
+    """Parse deadline string into datetime, or None if ambiguous/time-only.
+
+    Supports formats:
+    - "4 December 2026", "04 December 2026"
+    - "4th December 2026" (ordinal suffixes stripped)
+    - "4 December 2026 11:59pm", "04 December 2026 8:30am", "15 January 2027 at 11:59 PM"
+    - "04/12/2026" (interpreted as DD/MM/YYYY for Indian CDC system)
+
+    Returns None for time-only values (e.g., "3:45pm") or unsupported formats.
+    Never invents a date from time-only strings.
+    """
+    if not text:
+        return None
+
+    # Reject time-only strings: no 4-digit year means we cannot infer a date
+    if not re.search(r"\d{4}", text):
+        return None
+
+    # Normalize: remove ordinal suffixes (th, st, nd, rd) and clean punctuation
+    norm = re.sub(r"(\d+)(th|st|nd|rd)", r"\1", text, flags=re.IGNORECASE)
+    norm = norm.strip(",").strip()
+    # Remove common prepositions before time (e.g., "at 11:59 PM" -> "11:59 PM")
+    norm = re.sub(r"\bat\s+", "", norm, flags=re.IGNORECASE)
+
+    # Define format variants to try
+    formats = [
+        "%d %B %Y %I:%M%p",      # 4 December 2026 11:59pm
+        "%d %B %Y %I:%M %p",     # 4 December 2026 11:59 pm
+        "%d %B %Y",              # 4 December 2026
+        "%B %d %Y %H:%M",         # December 4, 2026 11:59
+        "%B %d %Y",               # December 4, 2026
+        "%d/%m/%Y",              # 04/12/2026 (DD/MM/YYYY for Indian CDC system)
+    ]
+
+    for fmt in formats:
+        try:
+            return datetime.strptime(norm, fmt)
+        except ValueError:
+            continue
+
+    return None
+
 
 # Configure logging with JSON format
 from shared.logging_config import setup_logging, get_logger
@@ -292,6 +338,10 @@ Email sender: {email_data.get('sender', 'Unknown')}
 
             classification_result = result
 
+            # Extract deadline_date from extracted_data.deadline string
+            deadline_text = classification_result.get("extracted_data", {}).get("deadline")
+            deadline_date = _parse_deadline_text(deadline_text)
+
             # Prepare email record
             email_record = Email(
                 gmail_message_id=email_data["gmail_message_id"],
@@ -303,6 +353,7 @@ Email sender: {email_data.get('sender', 'Unknown')}
                 extracted_data=json.dumps(classification_result.get("extracted_data", {})),
                 priority=classification_result.get("priority", Priority.MEDIUM.value),
                 status=EmailStatus.CLASSIFIED.value,
+                deadline_date=deadline_date,
             )
 
             # Save to database
