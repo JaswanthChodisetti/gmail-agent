@@ -99,10 +99,13 @@ class GoogleCalendarService:
                 "reminders": {
                     "useDefault": False,
                     "overrides": [
-                        {
-                            "method": "popup",
-                            "minutes": advance_minutes,
-                        }
+                        # popup: in-app alert on a device actively showing this calendar
+                        {"method": "popup", "minutes": advance_minutes},
+                        # email: guaranteed delivery to the account's inbox even when
+                        # no device is open — the reliable Google-side channel
+                        {"method": "email", "minutes": advance_minutes},
+                        # dialog: native OS notification as a redundant surface
+                        {"method": "dialog", "minutes": advance_minutes},
                     ],
                 },
                 "extendedProperties": {

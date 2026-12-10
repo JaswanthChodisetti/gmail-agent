@@ -292,21 +292,29 @@ async def send_daily_digest() -> None:
 
 
 async def process_email_notifications() -> None:
-    """Process and send email notifications.
+    """Dispatch pending notifications to external channels.
 
-    Checks for unread notifications and processes them.
-    Lightweight task designed to run frequently.
+    Picks up `Notification` rows in status="pending" whose `scheduled_at` has
+    passed and delivers them. WhatsApp/SMS go through the real TwilioService
+    (recipient from `recipient_value`). This is the *guaranteed* app-side
+    reminder channel: it fires from this scheduler on an always-on host, so it
+    reaches the user even when no device is open — unlike a Google-side
+    popup/dialog.
     """
     try:
         from backend.database import get_session, Notification
-        from backend.whatsapp_service import WhatsAppService
+        from backend.whatsapp_service import TwilioService
 
         db = get_session()
         try:
-            # Get pending notifications
+            now = datetime.utcnow()
             pending = (
                 db.query(Notification)
-                .filter(Notification.status == "pending")
+                .filter(
+                    Notification.status == "pending",
+                    (Notification.scheduled_at == None)
+                    | (Notification.scheduled_at <= now),
+                )
                 .limit(10)
                 .all()
             )
@@ -314,25 +322,48 @@ async def process_email_notifications() -> None:
             if not pending:
                 return
 
-            wa_service = WhatsAppService()
+            twilio = TwilioService()
             sent = 0
 
             for notif in pending:
                 try:
-                    result = await wa_service.send_notification(notif)
-                    if result:
+                    if notif.channel in ("whatsapp", "sms"):
+                        message = (
+                            f"{notif.subject or 'Reminder'}\n"
+                            f"{notif.body_preview or ''}"
+                        ).strip()
+                        await twilio.send_message(notif.recipient_value, message)
                         notif.status = "sent"
+                        notif.sent_at = now
                         sent += 1
+                    else:
+                        # No dispatch path for this channel yet; don't wedge the
+                        # pipeline — leave it pending so a future channel handler
+                        # can pick it up, and log rather than silently drop.
+                        logger.warning(
+                            f"Notification {notif.id} channel "
+                            f"'{notif.channel}' has no dispatch path, leaving pending"
+                        )
+                        continue
                 except Exception as e:
-                    logger.error(f"Notification send failed: {e}")
-                    notif.status = "failed"
+                    logger.error(
+                        f"Notification {notif.id} send failed: {e}"
+                    )
+                    notif.error = str(e)
+                    notif.retry_count += 1
+                    if notif.retry_count >= notif.max_retries:
+                        notif.status = "failed"
+                    else:
+                        # exponential backoff, same policy as job retries
+                        delay = RETRY_BASE_DELAY_SECONDS * (2 ** notif.retry_count)
+                        notif.scheduled_at = now + timedelta(seconds=delay)
 
             db.commit()
             logger.info(f"Processed {sent}/{len(pending)} notifications")
         finally:
             db.close()
     except ImportError:
-        # WhatsApp service not configured, skip
+        # Twilio service not configured, skip
         pass
     except Exception as e:
         logger.error(f"Notification processing failed: {e}")

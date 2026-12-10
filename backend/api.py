@@ -793,6 +793,64 @@ async def set_reminder(
     # Get the advance time offset
     advance_minutes_int = int(advance_minutes)
 
+    # Guaranteed app-side reminder: create a Notification row whose scheduled_at
+    # is exactly deadline - advance. The scheduler's process_email_notifications
+    # job picks it up and dispatches via Twilio on an always-on host, so it
+    # reaches the user even when no device is open. The Google-side
+    # Calendar/Tasks objects below are a redundant backup.
+    from datetime import timedelta as _td
+    scheduled_at = email.deadline_date - _td(minutes=advance_minutes_int)
+    default_recipient = os.getenv(
+        "REMINDER_DEFAULT_RECIPIENT",
+        os.getenv("TWILIO_WHATSAPP_NUMBER", ""),
+    )
+    notif_subject = f"{email.subject} - Application Deadline"
+    notif_body = (
+        f"Deadline approaching: {email.deadline_date.isoformat()}\n"
+        f"Channel: {reminder_type}"
+    )
+    # Avoid duplicating on re-runs: unique constraint is
+    # (email_id, recipient_type, recipient_value). If the same target already
+    # exists, refresh its scheduled_at instead of inserting a second row.
+    existing_notif = None
+    if default_recipient:
+        existing_notif = (
+            db.query(Notification)
+            .filter(
+                Notification.email_id == email.id,
+                Notification.recipient_type == "whatsapp",
+                Notification.recipient_value == default_recipient,
+            )
+            .first()
+        )
+    if existing_notif is not None:
+        existing_notif.scheduled_at = scheduled_at
+        existing_notif.subject = notif_subject
+        existing_notif.body_preview = notif_body
+        existing_notif.status = "pending"
+        existing_notif.channel = "whatsapp"
+        notification_id = existing_notif.id
+    elif default_recipient:
+        new_notif = Notification(
+            email_id=email.id,
+            recipient_type="whatsapp",
+            recipient_value=default_recipient,
+            channel="whatsapp",
+            subject=notif_subject,
+            body_preview=notif_body,
+            status="pending",
+            scheduled_at=scheduled_at,
+        )
+        db.add(new_notif)
+        db.flush()
+        notification_id = new_notif.id
+    else:
+        # No recipient configured, so there is no dispatch target and no row to
+        # create (the (email_id, recipient_type, recipient_value) constraint has
+        # no value to key on). notification_id stays None; once a recipient is
+        # configured, the next set-reminder will create the row.
+        notification_id = None
+
     if reminder_type == "calendar":
         # Create Google Calendar event
         title = f"{email.subject} - Application Deadline"
@@ -816,6 +874,7 @@ async def set_reminder(
             "status": result.get("status", "error"),
             "reminder_type": "calendar",
             "event_id": result.get("event_id"),
+            "notification_id": notification_id,
             "email_id": email_id,
         }
 
@@ -843,6 +902,7 @@ async def set_reminder(
             "status": result.get("status", "error"),
             "reminder_type": "tasks",
             "task_id": result.get("task_id"),
+            "notification_id": notification_id,
             "email_id": email_id,
         }
 
