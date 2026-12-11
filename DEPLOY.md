@@ -1,57 +1,163 @@
-# Gmail Agent Deployment Guide (WSL2 / Local Linux)
+# Gmail Agent Deployment Guide
 
-## Quick Start (Recommended for Development)
+## Quick Start (Development)
 
 ```bash
-cd /home/Jaswanth25/gmail_agent
+# Clone and enter project
+cd gmail_agent
+
+# Create virtual environment
+python3 -m venv .venv
 source .venv/bin/activate
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
+
+# Install dependencies
+pip install --upgrade pip
+pip install -r requirements.txt
+
+# Configure environment
+cp .env.example .env
+nano .env  # Fill in your credentials
+
+# Initialize database
+python3 -c "from backend.database import init_db; init_db()"
+
+# Run application
+uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-Access at: `http://localhost:8000` or `http://0.0.0.0:8000`
+Access at: `http://localhost:8000`
+API Documentation: `http://localhost:8000/docs`
 
 ---
 
-## Production: Supervisor Process Manager
+## Deployment Audit
 
-### Step 1: Install Supervisor
+Before deploying to production, review [DEPLOYMENT_AUDIT.md](./DEPLOYMENT_AUDIT.md). It documents deployment considerations: scheduler ownership under multiple workers, OAuth credential mounting, Docker Compose configuration, and other operational items.
+
+---
+
+## Production Deployment Options
+
+### Option 1: Docker (Recommended for Cloud)
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y supervisor
+# Build image
+docker build -t gmail-agent:latest .
+
+# Run container with required volumes
+docker run -d \
+  --name gmail-agent \
+  --restart unless-stopped \
+  -p 8000:8000 \
+  -v $(pwd)/gmail_agent.db:/app/gmail_agent.db \
+  -v $(pwd)/token.json:/app/token.json \
+  -v $(pwd)/personal_token.json:/app/personal_token.json \
+  -v $(pwd)/.enc_key:/app/.enc_key \
+  -v $(pwd)/credentials.json:/app/credentials.json \
+  -v $(pwd)/personal_credentials.json:/app/personal_credentials.json \
+  -v $(pwd)/logs:/app/logs \
+  -v $(pwd)/backups:/app/backups \
+  --env-file .env \
+  gmail-agent:latest
 ```
 
-### Step 2: Setup Application Directory
+**Docker Compose:**
+```bash
+docker-compose up -d
+```
+
+### Option 2: Systemd (Linux VMs / Bare Metal)
 
 ```bash
-# Create application user (optional but recommended)
+# 1. Create service user
 sudo adduser --system --no-create-home gmailagent
 
-# Copy project to production location
+# 2. Copy project to production location
 sudo mkdir -p /opt/gmail-agent
-sudo cp -r backend shared scripts main.py requirements.txt .env* .claude supervisor.conf /opt/gmail-agent/
+sudo cp -r backend shared scripts main.py requirements.txt .env* supervisor.conf /opt/gmail-agent/
 
-# Create required directories
+# 3. Create required directories
 sudo mkdir -p /opt/gmail-agent/logs /opt/gmail-agent/data /opt/gmail-agent/backups
 sudo chown -R gmailagent:gmailagent /opt/gmail-agent
+
+# 4. Create virtual environment and install dependencies
+sudo -u gmailagent python3 -m venv /opt/gmail-agent/.venv
+sudo -u gmailagent /opt/gmail-agent/.venv/bin/pip install -r /opt/gmail-agent/requirements.txt
+
+# 5. Install systemd service
+sudo cp gmail-agent.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable gmail-agent
+sudo systemctl start gmail-agent
+
+# 6. Check status
+sudo systemctl status gmail-agent
 ```
 
-### Step 3: Configure Environment
+**Service file** (`gmail-agent.service`):
+```ini
+[Unit]
+Description=Gmail Agent - AI Placement Mail Intelligence
+After=network.target
+
+[Service]
+Type=simple
+User=gmailagent
+WorkingDirectory=/opt/gmail-agent
+EnvironmentFile=/opt/gmail-agent/.env
+ExecStart=/opt/gmail-agent/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 1
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/opt/gmail-agent/logs/stdout.log
+StandardError=append:/opt/gmail-agent/logs/stderr.log
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/gmail-agent/logs /opt/gmail-agent/data /opt/gmail-agent/backups /opt/gmail-agent/gmail_agent.db
+
+[Install]
+WantedBy=multi-user.target
+```
+
+> **Important**: Use `--workers 1` (not 2) to avoid dual scheduler instances. The scheduler lease mechanism prevents duplicate jobs, but single-worker is simpler and avoids unnecessary complexity.
+
+### Option 3: Supervisor (WSL2 / Lightweight)
 
 ```bash
-# Set your secrets in production env file
-sudo nano /opt/gmail-agent/.env.production  # or use sudo visudo if needed
+# 1. Install supervisor
+sudo apt-get update && sudo apt-get install -y supervisor
 
-# Update supervisor config to use production env
-# Edit: sudo nano /etc/supervisor/conf.d/gmail-agent.conf
+# 2. Create application user (optional)
+sudo adduser --system --no-create-home gmailagent
+
+# 3. Copy project
+sudo mkdir -p /opt/gmail-agent
+sudo cp -r backend shared scripts main.py requirements.txt .env* supervisor.conf /opt/gmail-agent/
+sudo mkdir -p /opt/gmail-agent/logs /opt/gmail-agent/data /opt/gmail-agent/backups
+sudo chown -R gmailagent:gmailagent /opt/gmail-agent
+
+# 4. Setup virtual environment
+sudo -u gmailagent python3 -m venv /opt/gmail-agent/.venv
+sudo -u gmailagent /opt/gmail-agent/.venv/bin/pip install -r /opt/gmail-agent/requirements.txt
+
+# 5. Configure supervisor
+sudo cp supervisor.conf /etc/supervisor/conf.d/gmail-agent.conf
+
+# 6. Start services
+sudo supervisorctl reread
+sudo supervisorctl update
+sudo supervisorctl start gmail-agent
+sudo supervisorctl status
 ```
 
-Create `/etc/supervisor/conf.d/gmail-agent.conf`:
-
+**Supervisor config** (`supervisor.conf`):
 ```ini
 [program:gmail-agent]
-command=/opt/gmail-agent/.venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --workers 2
+command=/opt/gmail-agent/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 1
 directory=/opt/gmail-agent
+user=gmailagent
 autostart=true
 autorestart=true
 stopwaitsecs=30
@@ -63,66 +169,29 @@ stderr_logfile_maxbytes=10MB
 stderr_logfile_backups=5
 environment=PYTHONUNBUFFERED="1",PYTHONDONTWRITEBYTECODE="1"
 
+# Email processor worker (optional - for manual batch processing)
 [program:gmail-agent-worker]
 command=/opt/gmail-agent/.venv/bin/python scripts/email_processor.py
 directory=/opt/gmail-agent
-autostart=true
+user=gmailagent
+autostart=false
 autorestart=true
 startretries=3
 stdout_logfile=/opt/gmail-agent/logs/worker.stdout.log
-stdout_logfile_maxbytes=10MB
 stderr_logfile=/opt/gmail-agent/logs/worker.stderr.log
-stderr_logfile_maxbytes=10MB
-```
-
-### Step 4: Setup Virtual Environment
-
-```bash
-sudo /opt/gmail-agent/.venv/bin/pip install -r /opt/gmail-agent/requirements.txt
-```
-
-### Step 5: Enable and Start
-
-```bash
-# Reload supervisor configuration
-sudo supervisorctl reread
-sudo supervisorctl update
-
-# Start services
-sudo supervisorctl start gmail-agent
-sudo supervisorctl start gmail-agent-worker
-
-# Check status
-sudo supervisorctl status
-```
-
-### Monitoring
-
-```bash
-# View logs
-sudo tail -f /opt/gmail-agent/logs/stdout.log
-sudo tail -f /opt/gmail-agent/logs/stderr.log
-
-# Restart after changes
-sudo supervisorctl restart gmail-agent
-
-# Stop all services
-sudo supervisorctl stop gmail-agent gmail-agent-worker
 ```
 
 ---
 
-## HTTPS with Nginx Reverse Proxy (Optional)
+## HTTPS with Nginx Reverse Proxy
 
 ```bash
 # Install nginx
 sudo apt-get install -y nginx
 
-# Configure nginx
+# Configure site
 sudo nano /etc/nginx/sites-available/gmail-agent
 ```
-
-Add this config to `/etc/nginx/sites-available/gmail-agent`:
 
 ```nginx
 server {
@@ -156,25 +225,33 @@ sudo certbot --nginx -d your-domain.com
 
 ---
 
-## Cron Job: Database Backup Automation
+## Automated Database Backups
 
+### Cron (Simple)
 ```bash
-# Edit crontab
-crontab -e
+# Edit crontab for gmailagent user
+sudo crontab -u gmailagent -e
+
+# Daily at 2 AM
+0 2 * * * cd /opt/gmail-agent && /opt/gmail-agent/.venv/bin/python scripts/db_list_backups.py > /dev/null 2>&1
 ```
 
-Add this line to backup daily at 2 AM:
+### Systemd Timer (Robust)
+```bash
+# /etc/systemd/system/gmail-backup.service
+[Unit]
+Description=Gmail Agent Database Backup
 
-```cron
-0 2 * * * cd /home/Jaswanth25/gmail_agent && /home/Jaswanth25/gmail_agent/.venv/bin/python scripts/db_list_backups.py > /dev/null 2>&1
-```
+[Service]
+Type=oneshot
+User=gmailagent
+WorkingDirectory=/opt/gmail-agent
+EnvironmentFile=/opt/gmail-agent/.env
+ExecStart=/opt/gmail-agent/.venv/bin/python scripts/db_list_backups.py
 
-Or use systemd timer instead of cron:
-
-```ini
 # /etc/systemd/system/gmail-backup.timer
 [Unit]
-Description=Daily database backup
+Description=Daily database backup timer
 
 [Timer]
 OnCalendar=*-*-* 02:00:00
@@ -185,23 +262,49 @@ WantedBy=timers.target
 ```
 
 ```bash
+sudo systemctl daemon-reload
 sudo systemctl enable gmail-backup.timer
 sudo systemctl start gmail-backup.timer
 ```
 
 ---
 
-## Health Checks
+## Scheduler Ownership: TTL Configuration
 
-The application exposes two health endpoints:
+The scheduler uses a SQLite-based lease mechanism (`scheduler_ownership` table) to ensure exactly one APScheduler instance runs across multiple processes.
+
+### Environment Variable
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SCHEDULER_LEASE_TTL` | `30` | Lease TTL in seconds. Owner renews heartbeat every `TTL/2`. |
+
+### Tradeoff Analysis
+
+| TTL Value | Failover Time | Pros | Cons |
+|-----------|---------------|------|------|
+| **10-15s** | ~10-15s | Fast recovery after hard kill | Vulnerable to GC pauses, brief DB latency spikes |
+| **30s (default)** | ~30s | Balanced; tolerant of typical GC pauses | 30s window where no scheduler runs after hard kill |
+| **60-120s** | ~60-120s | Very resilient to pauses/latency | Long outage if owner dies; delayed failure detection |
+
+### Recommendations
+
+- **Development / Single-worker**: Keep default 30s or increase to 60s to avoid noise from laptop sleep/hibernate
+- **Production (supervised, single host)**: 30s is a good balance — supervisor restarts crashed workers quickly
+- **High-availability (multiple hosts)**: Consider 15s if fast failover is critical, but monitor for spurious lease theft
+
+> **Note**: The heartbeat renewal runs every `TTL/2` seconds. A hard-killed owner (SIGKILL) stops renewing immediately. The lease becomes "stale" when `heartbeat_at < now() - TTL`. The next worker to call `claim_scheduler_lease()` will steal it. Worst-case failover = TTL + time until next claim attempt.
+
+---
+
+## Health Checks
 
 | Endpoint | Auth Required | Description |
 |----------|---------------|-------------|
-| `GET /healthz` | No | Public check for load balancers |
+| `GET /healthz` | No | Public liveness probe for load balancers |
 | `GET /health` | X-API-Key header | Full circuit breaker status |
 
 Example health response:
-
 ```json
 {
   "status": "healthy",
@@ -211,7 +314,6 @@ Example health response:
   "circuit_breakers": {
     "gemini": {"state": "closed", "failures": 0},
     "gmail": {"state": "closed", "failures": 0},
-    "twilio": {"state": "closed", "failures": 0},
     "database": {"state": "closed", "failures": 0}
   }
 }
@@ -219,34 +321,85 @@ Example health response:
 
 ---
 
+## Log Rotation
+
+Create `/etc/logrotate.d/gmail-agent`:
+
+```bash
+/opt/gmail-agent/logs/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0644 gmailagent gmailagent
+}
+```
+
+---
+
 ## Troubleshooting
 
-### Check logs
+### Check Logs
 ```bash
+# Systemd
 sudo journalctl -u gmail-agent -n 100
+
+# Supervisor
 tail -f /opt/gmail-agent/logs/stdout.log
 tail -f /opt/gmail-agent/logs/stderr.log
+
+# Docker
+docker logs gmail-agent -f
 ```
 
-### Verify services running
+### Verify Services Running
 ```bash
+# Systemd
+sudo systemctl status gmail-agent
+
+# Supervisor
 supervisorctl status
-ps aux | grep uvicorn
+
+# Docker
+docker ps | grep gmail-agent
 ```
 
-### Restart service
+### Restart Service
 ```bash
+# Systemd
+sudo systemctl restart gmail-agent
+
+# Supervisor
 sudo supervisorctl restart gmail-agent
-sudo systemctl reload nginx  # if using nginx
+
+# Docker
+docker restart gmail-agent
 ```
 
-### Test OAuth token
+### Test OAuth Token
 ```bash
 python3 test_oauth.py
 ```
 
-### Run test suite
+### Run Test Suite
 ```bash
 source .venv/bin/activate
 pytest tests/ -v
 ```
+
+---
+
+## Production Checklist
+
+- [ ] Set `ENVIRONMENT=production` and `DEBUG=false` in `.env`
+- [ ] Generate strong `SECRET_KEY`, `SETTINGS_API_KEY`, `ENCRYPTION_KEY`
+- [ ] Use PostgreSQL (`DATABASE_URL=postgresql://...`) for production
+- [ ] Configure reverse proxy (Nginx) with SSL/TLS
+- [ ] Set up log rotation
+- [ ] Schedule automated database backups
+- [ ] Monitor `/health` endpoint with alerting
+- [ ] Ensure only ONE scheduler instance runs (`--workers 1`)
+- [ ] Mount `credentials.json` and `personal_credentials.json` in Docker
+- [ ] Review `DEPLOYMENT_AUDIT.md` for additional considerations

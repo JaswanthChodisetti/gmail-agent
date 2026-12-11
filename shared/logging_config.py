@@ -27,7 +27,6 @@ from typing import Any, Dict, Optional
 # Keys that MUST be redacted from every log record
 _SENSITIVE_KEYS = frozenset({
     "GEMINI_API_KEY", "GMAIL_OAUTH_CLIENT_ID", "GMAIL_OAUTH_CLIENT_SECRET",
-    "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN",
     "ENCRYPTION_KEY", "SECRET_KEY", "SETTINGS_API_KEY",
     "PERSONAL_GMAIL_CLIENT_ID", "PERSONAL_GMAIL_CLIENT_SECRET",
 })

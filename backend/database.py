@@ -18,6 +18,7 @@ from sqlalchemy.orm import relationship, sessionmaker
 from sqlalchemy import create_engine, Enum as SqlEnum
 import threading
 import os
+from typing import Optional
 
 Base = declarative_base()
 
@@ -209,9 +210,9 @@ class Notification(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     email_id = Column(Integer, ForeignKey("emails.id"), nullable=True, index=True)
-    recipient_type = Column(String, nullable=False)  # "student_email", "whatsapp", "browser"
-    recipient_value = Column(String, nullable=False)  # actual address/number
-    channel = Column(String, nullable=False)  # "gmail", "whatsapp", "sms", "push"
+    recipient_type = Column(String, nullable=False)  # "student_email", "browser", "google"
+    recipient_value = Column(String, nullable=False)  # actual address/id
+    channel = Column(String, nullable=False)  # "gmail", "calendar", "tasks", "push"
     subject = Column(String, nullable=True)
     body_preview = Column(Text, nullable=True)
     status = Column(String, default="pending", nullable=False)  # pending / sent / failed
@@ -427,6 +428,26 @@ class ScheduledJob(Base):
     )
 
 
+class SchedulerOwner(Base):
+    """Single-row lease that enforces one scheduler owner across processes.
+
+    The table holds exactly one row (id=1). The owning process records
+    ``owner_pid`` and periodically refreshes ``heartbeat_at``. A lease is
+    re-claimable only when it is unclaimed, held by the same pid, or stale
+    (heartbeat older than the TTL), so a hard-killed owner cannot block the
+    scheduler forever.
+    """
+
+    __tablename__ = "scheduler_ownership"
+
+    id = Column(Integer, primary_key=True, default=1)
+    owner_pid = Column(Integer, nullable=True)
+    owner_host = Column(String, nullable=True)
+    owner_token = Column(String, nullable=True)
+    acquired_at = Column(DateTime, nullable=True)
+    heartbeat_at = Column(DateTime, nullable=True)
+
+
 # Engine and session configuration
 _engine = None
 _engine_lock = threading.Lock()
@@ -473,3 +494,199 @@ def init_db():
         Base.metadata.create_all(bind=engine, checkfirst=True)
     except Exception:
         pass  # Tables may already exist from previous runs
+
+
+# ─── Scheduler ownership lease (single-row, cross-process) ──────────────────
+#
+# Exactly one row (id=1) in ``scheduler_ownership`` is the lease. The claim is
+# an atomic UPDATE guarded by a WHERE clause that only matches when the lease
+# is unclaimed, already held by this pid, or stale (heartbeat older than the
+# TTL). Because SQLite serializes writers, two racing workers both reach the
+# UPDATE and only one's WHERE clause matches after the first commits, so
+# exactly one process becomes owner. No Redis, no new service.
+
+def _ensure_ownership_row(db) -> None:
+    """Guarantee the single lease row (id=1) exists before claiming.
+
+    A concurrent second process may lose the insert race; that is harmless
+    because the row is now present for the atomic claim UPDATE.
+    """
+    from sqlalchemy import insert
+
+    try:
+        db.execute(
+            insert(SchedulerOwner).values(id=1)
+        )
+        db.commit()
+    except Exception:
+        # Row already exists (race lost) or transient error: rollback so the
+        # caller's subsequent UPDATE starts from a clean session.
+        db.rollback()
+
+
+def claim_scheduler_lease(
+    owner_pid: int, host: str, ttl_seconds: int, db=None
+) -> Optional[str]:
+    """Attempt to claim the scheduler-ownership lease.
+
+    Returns an opaque owner token on success, or None when another live
+    process already holds a fresh lease. The caller should use ``db`` (a
+    session owned by the test) for isolation; otherwise a fresh session is
+    opened and closed here.
+    """
+    import uuid
+    from datetime import timedelta
+    from sqlalchemy import update
+
+    close = False
+    if db is None:
+        db = get_session()
+        close = True
+    try:
+        # Ensure the lease table exists (fresh DB: claim may run before
+        # create_scheduler's init_db). Idempotent no-op on an initialized DB.
+        init_db()
+        _ensure_ownership_row(db)
+
+        now = datetime.utcnow()
+        stale_before = now - timedelta(seconds=ttl_seconds)
+        token = uuid.uuid4().hex
+
+        from sqlalchemy import or_
+        result = db.execute(
+            update(SchedulerOwner)
+            .where(
+                or_(
+                    SchedulerOwner.owner_pid == owner_pid,
+                    SchedulerOwner.owner_pid.is_(None),
+                    SchedulerOwner.heartbeat_at < stale_before,
+                )
+            )
+            .values(
+                owner_pid=owner_pid,
+                owner_host=host,
+                owner_token=token,
+                acquired_at=now,
+                heartbeat_at=now,
+            )
+        )
+        db.commit()
+        return token if result.rowcount else None
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if close:
+            db.close()
+
+
+def _lease_token_condition(owner_pid: int, token: str):
+    from sqlalchemy import and_
+
+    return and_(
+        SchedulerOwner.owner_pid == owner_pid,
+        SchedulerOwner.owner_token == token,
+    )
+
+
+def renew_scheduler_lease(owner_pid: int, token: str, db=None) -> bool:
+    """Refresh the heartbeat for a lease this process holds.
+
+    Returns True if the lease is still held by this (pid, token) and was
+    renewed; False otherwise (e.g., the lease was stolen after our owner died
+    and a stale window elapsed).
+    """
+    from sqlalchemy import update
+
+    close = False
+    if db is None:
+        db = get_session()
+        close = True
+    try:
+        result = db.execute(
+            update(SchedulerOwner)
+            .where(_lease_token_condition(owner_pid, token))
+            .values(heartbeat_at=datetime.utcnow())
+        )
+        db.commit()
+        return bool(result.rowcount)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if close:
+            db.close()
+
+
+def release_scheduler_lease(owner_pid: int, token: str, db=None) -> bool:
+    """Release the lease if this process still owns it.
+
+    Only clears fields we own; never releases a lease that has already been
+    stolen by another process.
+    """
+    from sqlalchemy import update
+
+    close = False
+    if db is None:
+        db = get_session()
+        close = True
+    try:
+        result = db.execute(
+            update(SchedulerOwner)
+            .where(_lease_token_condition(owner_pid, token))
+            .values(
+                owner_pid=None,
+                owner_host=None,
+                owner_token=None,
+                heartbeat_at=None,
+            )
+        )
+        db.commit()
+        return bool(result.rowcount)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if close:
+            db.close()
+
+
+def clear_scheduler_lease(db=None) -> None:
+    """Delete the lease row entirely (used by tests to reset isolation)."""
+    close = False
+    if db is None:
+        db = get_session()
+        close = True
+    try:
+        db.query(SchedulerOwner).delete()
+        db.commit()
+    except Exception:
+        db.rollback()
+    finally:
+        if close:
+            db.close()
+
+
+def get_scheduler_lease_owner() -> Optional[dict]:
+    """Return the current lease owner as a dict, or None if unclaimed.
+
+    A lease row with ``owner_pid`` NULL is treated as unclaimed, so this
+    returns None both when no row exists and when the holder has released.
+    """
+    db = get_session()
+    try:
+        row = db.query(SchedulerOwner).filter(SchedulerOwner.id == 1).first()
+        if row is None or row.owner_pid is None:
+            return None
+        return {
+            "owner_pid": row.owner_pid,
+            "owner_host": row.owner_host,
+            "acquired_at": row.acquired_at,
+            "heartbeat_at": row.heartbeat_at,
+        }
+    except Exception:
+        # Table may not exist on a freshly-created database; treat as
+        # unclaimed rather than erroring out a /health read.
+        return None
+    finally:
+        db.close()

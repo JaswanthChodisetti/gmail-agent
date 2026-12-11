@@ -8,6 +8,9 @@ that consumes `email.deadline_date` is exercised:
   - a NULL deadline_date short-circuits with the "No deadline date set" error
   - the chosen advance_minutes is persisted on the ApplicationChannel record
   - reminder_type routes to the calendar vs. tasks branch
+  - the calendar path attaches Google-side reminder overrides (popup + email
+    + dialog, useDefault=False) so a deadline reminder reliably reaches the
+    account's inbox even when no device is open
 
 Uses a unique per-run temp-file SQLite DB (same isolation pattern as
 test_phase_i_acceptance.py) so the endpoint's session dependency works.
@@ -22,15 +25,12 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import text
 
 TEST_DB_NAME = f"test_reminder_logic_{uuid.uuid4().hex}.db"
 PROJECT_ROOT = Path(__file__).parent.parent
 
 os.environ.setdefault("DATABASE_URL", f"sqlite:///./{TEST_DB_NAME}")
 os.environ.setdefault("ENCRYPTION_KEY", "test-encryption-key-32-bytes-long!!")
-# Config-default recipient so set-reminder arms the app-side Notification row.
-os.environ["REMINDER_DEFAULT_RECIPIENT"] = "+15551234567"
 
 from backend.main import app  # noqa: E402
 from backend.database import Base, get_session, init_db  # noqa: E402
@@ -86,6 +86,15 @@ def _make_email(db, deadline, gid=None):
     db.commit()
     db.refresh(em)
     return em
+
+
+class _FakeResponse:
+    """Stand-in for httpx.Response returned by the patched http_client."""
+    status_code = 200
+    _body = {}
+
+    def json(self):
+        return self._body
 
 
 class TestDeadlineDrivenReminder:
@@ -174,98 +183,53 @@ class TestDeadlineDrivenReminder:
         })
         assert resp.status_code == 400
 
-    def test_guaranteed_notification_row_created(self, client, db_session):
-        """set-reminder must arm the app-side channel: a pending Notification
-        row whose scheduled_at == deadline - advance_minutes."""
+    def test_calendar_event_carries_reliable_reminder_overrides(self, client, db_session):
+        """The calendar path must reliably notify Google-side: the event
+        payload disables default reminders and overrides with popup + email +
+        dialog at the advance offset, so the reminder fires even when no
+        device is open. Also verifies no app-side Notification row is created
+        (reminders are now dispatched Google-side only)."""
         future = datetime.utcnow() + timedelta(days=2)
         em = _make_email(db_session, future)
-        expected_scheduled = future - timedelta(minutes=1440)
+        advance = 1440
 
-        async def fake_calendar(title, deadline, advance_minutes, description=""):
-            return {"status": "created", "event_id": "evt-456", "reminder_time": "x"}
+        captured = {}
+        http_client = api.calendar_service.http_client
 
-        with _patch(api, "calendar_service.create_reminder_event", fake_calendar):
+        async def fake_post(url, json=None, params=None, **kw):
+            captured["url"] = url
+            captured["json"] = json
+            fake = _FakeResponse()
+            fake._body = {"id": "evt-captured"}
+            return fake
+
+        from unittest.mock import patch as _mpatch
+        with _mpatch.object(http_client, "post", fake_post):
             resp = client.post("/api/set-reminder", headers=HEADER_API_KEY, json={
                 "email_id": em.id,
-                "advance_minutes": 1440,
+                "advance_minutes": advance,
                 "reminder_type": "calendar",
             })
 
         assert resp.status_code == 200, resp.text
-        # endpoint reports the armed notification id
-        assert resp.json()["notification_id"] is not None
-        db_session.expire_all()
-        n = db_session.query(Notification).filter_by(email_id=em.id).first()
-        assert n is not None
-        assert n.channel == "whatsapp"
-        assert n.status == "pending"
-        assert n.recipient_value == "+15551234567"
-        assert n.scheduled_at == expected_scheduled
+        assert resp.json()["status"] == "created"
+        assert resp.json()["event_id"] == "evt-captured"
 
-    def test_dispatch_job_sends_and_marks_sent(self, db_session):
-        """The fixed process_email_notifications job picks up the pending row
-        whose scheduled_at has passed and calls TwilioService.send_message."""
-        import backend.whatsapp_service as _wa
-        from backend import scheduler
-
-        # backdate scheduled_at so it's due now
-        em = _make_email(db_session, None)
-        due = datetime.utcnow() - timedelta(minutes=1)
-        n = Notification(
-            email_id=em.id,
-            recipient_type="whatsapp",
-            recipient_value="+15551234567",
-            channel="whatsapp",
-            subject="Deadline reminder",
-            body_preview="Apply by tomorrow",
-            status="pending",
-            scheduled_at=due,
+        event = captured["json"]
+        assert "events" in captured["url"]
+        reminders = event["reminders"]
+        assert reminders["useDefault"] is False
+        methods = {r["method"]: r["minutes"] for r in reminders["overrides"]}
+        assert methods == {"popup": advance, "email": advance, "dialog": advance}
+        # extended properties tag the event as a placement reminder
+        assert (
+            event["extendedProperties"]["private"]["type"] == "placement_reminder"
+            and event["extendedProperties"]["private"]["advance_minutes"] == str(advance)
         )
-        db_session.add(n)
-        db_session.commit()
-        db_session.expire_all()
 
-        sent = {}
-
-        async def fake_send(to_number, message, content_sid=None):
-            sent["to"] = to_number
-            sent["message"] = message
-            return {"status": "sent", "sid": "sm-1"}
-
-        # The job does `from backend.whatsapp_service import TwilioService` at
-        # call time, so patch the class on its defining module, not on scheduler.
-        from unittest.mock import patch as _mpatch
-        with _mpatch.object(_wa, "TwilioService", _fake_twilio_cls(sent, fake_send)):
-            _run_async(scheduler.process_email_notifications())
-
-        db_session.expire_all()
-        n = db_session.query(Notification).get(n.id)
-        assert n.status == "sent"
-        assert n.sent_at is not None
-        assert sent["to"] == "+15551234567"
-        assert "Deadline reminder" in sent["message"]
-
-
-def _run_async(coro):
-    """Run an awaitable in a fresh event loop (the job is async)."""
-    import asyncio
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
-
-
-def _fake_twilio_cls(sent, fake_send):
-    """Return a replacement class object whose instance .send_message is fake."""
-    class _FakeTwilio:
-        def __init__(self, *a, **k):
-            pass
-
-        async def send_message(self, to_number, message, content_sid=None):
-            return await fake_send(to_number, message, content_sid)
-
-    return _FakeTwilio
+        # no app-side Notification row is created by set-reminder anymore
+        assert "notification_id" not in resp.json()
+        assert db_session.query(Notification).filter_by(email_id=em.id).first() is None
 
 
 def _patch(module, dotted, replacement):

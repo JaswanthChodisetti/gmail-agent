@@ -12,11 +12,6 @@ class Settings(BaseModel):
     gmail_oauth_client_secret: str = Field(default="", alias="GMAIL_OAUTH_CLIENT_SECRET")
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     ai_provider: str = Field(default="gemini", alias="AI_PROVIDER")
-    twilio_account_sid: str = Field(default="", alias="TWILIO_ACCOUNT_SID")
-    twilio_auth_token: str = Field(default="", alias="TWILIO_AUTH_TOKEN")
-    twilio_whatsapp_number: str = Field(
-        default="+14155238886", alias="TWILIO_WHATSAPP_NUMBER"
-    )
     database_url: str = Field(
         default="sqlite:///./gmail_agent.db", alias="DATABASE_URL"
     )
@@ -29,7 +24,7 @@ class Settings(BaseModel):
     )
     app_name: str = Field(default="gmail-agent", alias="APP_NAME")
     app_description: str = Field(
-        default="AI Placement Mail Intelligence & WhatsApp Notification Agent"
+        default="AI Placement Mail Intelligence Agent"
     )
     debug: bool = Field(default=True, alias="DEBUG")
     environment: str = Field(default="development", alias="ENVIRONMENT")
@@ -90,13 +85,6 @@ ERROR_CODES = {
         message="AI information extraction failed",
         context="Structured output generation failed",
         recovery="Validate output schema, check AI provider response format",
-    ),
-    "WA_SEND_001": ErrorCode(
-        code="WA_SEND_001",
-        severity="High",
-        message="Failed to send WhatsApp notification",
-        context="Twilio API error or invalid number",
-        recovery="Verify Twilio credentials and sandbox status, check phone number format",
     ),
     "SCHED_001": ErrorCode(
         code="SCHED_001",

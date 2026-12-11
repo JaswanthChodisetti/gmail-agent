@@ -1,0 +1,22 @@
+/opt/gmail-agent/logs/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0644 gmailagent gmailagent
+    postrotate
+        /usr/bin/systemctl reload gmail-agent > /dev/null 2>&1 || true
+    endscript
+}
+
+/opt/gmail-agent/logs/*.stdout.log /opt/gmail-agent/logs/*.stderr.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0644 gmailagent gmailagent
+}

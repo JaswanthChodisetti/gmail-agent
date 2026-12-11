@@ -30,9 +30,17 @@ client_secret_*.json*
 *.db-journal
 *-journal
 
+# Test databases (generated during test runs)
+test_*.db
+test_*.db-journal
+test_*.db.tmp/
+tmp_verify.db
+test_repro.db
+
 # Logs
 logs/
 *.log
+server.log
 
 # Backups
 backups/
@@ -47,6 +55,7 @@ backups/
 frontend/node_modules/
 frontend/dist/
 frontend/package-lock.json
+frontend/.vite/
 
 # OS
 .DS_Store
@@ -69,10 +78,27 @@ graphify-out/
 # Personal data
 agent for gmail/
 
-# Frontend dev servers / caches
-frontend/.vite/
-
 # Coverage
 htmlcov/
 .coverage
 coverage.xml
+
+# Docker
+.dockerignore
+
+# IDE/Editor project files
+*.swp
+*.swo
+*~
+
+# Local development files
+.local/
+*.local
+
+# Environment override files
+.env.local
+.env.*.local
+
+# Build artifacts
+*.egg
+*.whl

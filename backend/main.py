@@ -32,7 +32,6 @@ from backend import scheduler as scheduler_module
 # ── Global circuit breakers (singleton per-provider instances) ────────────────
 _gemini_cb   = CircuitBreaker("gemini", failure_threshold=5, recovery_timeout=60)
 _gmail_cb    = CircuitBreaker("gmail",  failure_threshold=3, recovery_timeout=30)
-_twilio_cb   = CircuitBreaker("twilio", failure_threshold=3, recovery_timeout=30)
 _db_cb       = CircuitBreaker("database", failure_threshold=5, recovery_timeout=30)
 
 
@@ -53,7 +52,7 @@ async def lifespan(app: FastAPI):
 # Create FastAPI app
 app = FastAPI(
     title="Gmail Agent API",
-    description="AI Placement Mail Intelligence & WhatsApp Notification Agent",
+    description="AI Placement Mail Intelligence Agent",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -112,12 +111,12 @@ async def health(
         "service": "gmail-agent",
         "version": "0.1.0",
         "api_key_verified": True,
+        "scheduler": scheduler_module.get_scheduler_status(),
         "circuit_breakers": {
             name: cb.snapshot()
             for name, cb in [
                 ("gemini", _gemini_cb),
                 ("gmail", _gmail_cb),
-                ("twilio", _twilio_cb),
                 ("database", _db_cb),
             ]
         },

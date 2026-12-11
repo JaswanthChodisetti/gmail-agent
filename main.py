@@ -4,8 +4,8 @@ from fastapi import FastAPI
 from backend.api import router
 
 app = FastAPI(
-    title='Gmail Agent - Placement Mail Intelligence & WhatsApp Notification',
-    description='AI-powered email placement classification with WhatsApp notifications',
+    title='Gmail Agent - Placement Mail Intelligence',
+    description='AI-powered email placement classification with Google Calendar reminders',
     version='1.0.0'
 )
 

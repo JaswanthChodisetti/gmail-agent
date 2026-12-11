@@ -6,7 +6,6 @@
 #   make dev         - Start backend + frontend in development
 #   make gmail-auth  - Run Gmail OAuth setup (interactive)
 #   make gmail-auth-test - Test existing Gmail token
-#   make twilio-test - Test Twilio/WhatsApp configuration
 #   make test        - Run full test suite
 #   make db-backup   - Create database backup
 #   make db-restore  - Restore from latest backup
@@ -99,7 +98,7 @@ endef
 # Main Targets
 # ============================================================================
 
-.PHONY: help setup dev gmail-auth gmail-auth-test twilio-test test db-backup db-restore db-shell db-list-backups logs shell check-env
+.PHONY: help setup dev gmail-auth gmail-auth-test test db-backup db-restore db-shell db-list-backups logs shell check-env
 
 # Default target - show help
 help:
@@ -110,7 +109,6 @@ help:
 	@echo "  $(GREEN)dev$(NC)            - Start backend + frontend in development"
 	@echo "  $(GREEN)gmail-auth$(NC)      - Run Gmail OAuth setup (interactive)"
 	@echo "  $(GREEN)gmail-auth-test$(NC) - Test existing Gmail token"
-	@echo "  $(GREEN)twilio-test$(NC)    - Test Twilio/WhatsApp configuration"
 	@echo "  $(GREEN)test$(NC)           - Run full test suite"
 	@echo "  $(GREEN)db-backup$(NC)      - Create database backup"
 	@echo "  $(GREEN)db-restore$(NC)     - Restore from latest backup"
@@ -219,29 +217,6 @@ gmail-auth-test:
 	$(call check_venv)
 
 	cd $(PROJECT_ROOT) && source .env && $(PYTHON) $(SCRIPTS_DIR)/gmail_oauth.py --test
-
-# ------------------------------------------------------------
-# twilio-test: Test Twilio/WhatsApp configuration
-# ------------------------------------------------------------
-twilio-test:
-	$(call print_header,Testing Twilio/WhatsApp Configuration)
-	$(call check_env)
-	$(call check_venv)
-
-	@echo "Checking Twilio credentials..."
-	@if grep -q "TWILIO_ACCOUNT_SID" $(ENV_FILE) && grep -q "TWILIO_AUTH_TOKEN" $(ENV_FILE); then \
-		echo "Twilio credentials found in .env"; \
-	else \
-		echo "$(YELLOW)⚠️  Twilio credentials not found in .env$(NC)"; \
-		echo "Note: WhatsApp integration is currently on hold (Phase D)"; \
-		echo "Notifications use Google Calendar/Tasks instead"; \
-	fi
-
-	@echo ""
-	@echo "Testing Twilio API connectivity..."
-	cd $(PROJECT_ROOT) && source .env && $(PYTHON) $(SCRIPTS_DIR)/twilio_test.py
-
-	$(call print_success,Twilio test complete)
 
 # ------------------------------------------------------------
 # test: Run full test suite

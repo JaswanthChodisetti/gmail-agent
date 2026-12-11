@@ -9,9 +9,6 @@ services:
     restart: unless-stopped
     ports:
       - "8000:8000"
-    environment:
-      # Environment file with secrets
-      - ENV_FILE=/run/secrets/.env
     env_file:
       - .env
     volumes:
@@ -20,13 +17,10 @@ services:
       - gmail_agent_logs:/app/logs
       - ./gmail_agent.db:/app/gmail_agent.db:rw
       - ./token.json:/app/token.json:rw
+      - ./personal_token.json:/app/personal_token.json:rw
       - ./.enc_key:/app/.enc_key:rw
-    secrets:
-      - .env
-      - token.json
-      - .enc_key
-      - credentials.json
-      - gmail_agent_db
+      - ./credentials.json:/app/credentials.json:ro
+      - ./personal_credentials.json:/app/personal_credentials.json:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
       interval: 30s
@@ -75,15 +69,3 @@ volumes:
     driver: local
   redis_data:
     driver: local
-
-secrets:
-  .env:
-    file: .env
-  token.json:
-    file: token.json
-  .enc_key:
-    file: .enc_key
-  credentials.json:
-    file: credentials.json
-  gmail_agent_db:
-    file: gmail_agent.db

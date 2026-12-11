@@ -39,6 +39,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from backend.database import get_engine, ScheduledJob, init_db
+from backend.database import (
+    claim_scheduler_lease,
+    renew_scheduler_lease,
+    release_scheduler_lease,
+    clear_scheduler_lease,
+    get_scheduler_lease_owner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,12 +59,51 @@ JOB_TIMEOUT_SECONDS = int(os.getenv("JOB_TIMEOUT_SECONDS", "300"))
 DEFAULT_MAX_RETRIES = int(os.getenv("DEFAULT_MAX_RETRIES", "3"))
 RETRY_BASE_DELAY_SECONDS = int(os.getenv("RETRY_BASE_DELAY_SECONDS", "5"))
 MISFIRE_GAP_LIMIT = int(os.getenv("MISFIRE_GAP_LIMIT", "3600"))  # Max gap to consider misfired (seconds)
+# Lease TTL for scheduler ownership: a hard-killed owner's lease expires after
+# this many seconds without a heartbeat, letting the next start reclaim it.
+OWNER_LEASE_TTL_SECONDS = int(os.getenv("SCHEDULER_OWNER_LEASE_TTL_SECONDS", "30"))
 
 
 # ─── Scheduler State ───────────────────────────────────────────────────────────
 
 _scheduler: Optional[AsyncIOScheduler] = None
 _job_status_store: dict[str, str] = {}  # In-memory lock: job_id -> "running"/"idle"
+
+# Scheduler-ownership lease state (single-owner enforcement across processes).
+# A process only runs the scheduler after winning the DB lease; losers serve
+# HTTP only and let the owner run polling/digest/reminder jobs.
+_owner_pid: int = os.getpid()
+_owner_host: str = os.getenv("HOSTNAME", "") or "localhost"
+_owner_token: Optional[str] = None
+_heartbeat_task: Optional[asyncio.Task] = None
+
+
+async def _heartbeat_loop() -> None:
+    """Renew the ownership lease every TTL/2 while we hold it.
+
+    If renewal ever fails (lease stolen or DB error), stop the heartbeat so a
+    dead/stolen owner stops claiming the lease. The APScheduler itself keeps
+    running for this process's lifetime; ownership is about *who may start a
+    scheduler*, asserted once at start, not continuously revoked mid-run.
+    """
+    global _owner_token
+    interval = OWNER_LEASE_TTL_SECONDS / 2
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                ok = renew_scheduler_lease(_owner_pid, _owner_token)
+            except Exception:
+                logger.warning("Scheduler lease heartbeat failed; will stop renewing")
+                ok = False
+            if not ok:
+                logger.warning(
+                    "Lost scheduler ownership lease; stopping heartbeat"
+                )
+                _owner_token = None
+                return
+    except asyncio.CancelledError:
+        return
 
 
 def calculate_next_retry_delay(attempt: int, base_seconds: int = None) -> int:
@@ -291,85 +337,6 @@ async def send_daily_digest() -> None:
         raise
 
 
-async def process_email_notifications() -> None:
-    """Dispatch pending notifications to external channels.
-
-    Picks up `Notification` rows in status="pending" whose `scheduled_at` has
-    passed and delivers them. WhatsApp/SMS go through the real TwilioService
-    (recipient from `recipient_value`). This is the *guaranteed* app-side
-    reminder channel: it fires from this scheduler on an always-on host, so it
-    reaches the user even when no device is open — unlike a Google-side
-    popup/dialog.
-    """
-    try:
-        from backend.database import get_session, Notification
-        from backend.whatsapp_service import TwilioService
-
-        db = get_session()
-        try:
-            now = datetime.utcnow()
-            pending = (
-                db.query(Notification)
-                .filter(
-                    Notification.status == "pending",
-                    (Notification.scheduled_at == None)
-                    | (Notification.scheduled_at <= now),
-                )
-                .limit(10)
-                .all()
-            )
-
-            if not pending:
-                return
-
-            twilio = TwilioService()
-            sent = 0
-
-            for notif in pending:
-                try:
-                    if notif.channel in ("whatsapp", "sms"):
-                        message = (
-                            f"{notif.subject or 'Reminder'}\n"
-                            f"{notif.body_preview or ''}"
-                        ).strip()
-                        await twilio.send_message(notif.recipient_value, message)
-                        notif.status = "sent"
-                        notif.sent_at = now
-                        sent += 1
-                    else:
-                        # No dispatch path for this channel yet; don't wedge the
-                        # pipeline — leave it pending so a future channel handler
-                        # can pick it up, and log rather than silently drop.
-                        logger.warning(
-                            f"Notification {notif.id} channel "
-                            f"'{notif.channel}' has no dispatch path, leaving pending"
-                        )
-                        continue
-                except Exception as e:
-                    logger.error(
-                        f"Notification {notif.id} send failed: {e}"
-                    )
-                    notif.error = str(e)
-                    notif.retry_count += 1
-                    if notif.retry_count >= notif.max_retries:
-                        notif.status = "failed"
-                    else:
-                        # exponential backoff, same policy as job retries
-                        delay = RETRY_BASE_DELAY_SECONDS * (2 ** notif.retry_count)
-                        notif.scheduled_at = now + timedelta(seconds=delay)
-
-            db.commit()
-            logger.info(f"Processed {sent}/{len(pending)} notifications")
-        finally:
-            db.close()
-    except ImportError:
-        # Twilio service not configured, skip
-        pass
-    except Exception as e:
-        logger.error(f"Notification processing failed: {e}")
-        raise
-
-
 # ─── Reminder Scheduling Functions (Phase G) ────────────────────────────────
 
 
@@ -390,7 +357,7 @@ def schedule_reminder(
         student_id: Student identifier
         deadline: ISO format deadline string
         reminder_before_hours: Hours before deadline to remind
-        channel: Reminder channel (email, whatsapp, sms)
+        channel: Reminder channel (email)
         reminder_time: Optional specific time for reminder
 
     Returns:
@@ -465,13 +432,6 @@ TASK_REGISTRY: dict[str, dict[str, Any]] = {
         "max_instances": 1,
         "misfire_grace_time": 3600,  # 1 hour
     },
-    "process_notifications": {
-        "func": process_email_notifications,
-        "trigger": "interval",
-        "seconds": 300,  # Every 5 minutes
-        "max_instances": 1,
-        "misfire_grace_time": 60,
-    },
 }
 
 
@@ -538,8 +498,27 @@ async def start_scheduler() -> None:
 
     Called during FastAPI app startup via lifespan context manager.
     Ensures proper initialization and recovery of any missed jobs.
+
+    Ownership: only the process that wins the scheduler-ownership lease runs
+    the scheduler. Losers log and return, serving HTTP only, so polling,
+    digest and reminder jobs never fire from more than one worker.
     """
-    global _scheduler
+    global _scheduler, _owner_token, _heartbeat_task
+
+    # Already the owner and running — nothing to do.
+    if _scheduler is not None and _scheduler.running:
+        return
+
+    token = claim_scheduler_lease(_owner_pid, _owner_host, OWNER_LEASE_TTL_SECONDS)
+    if token is None:
+        logger.info(
+            "Scheduler not started: another process (pid %s) owns the scheduler; "
+            "this worker will serve HTTP only",
+            get_scheduler_lease_owner().get("owner_pid") if get_scheduler_lease_owner() else "?",
+        )
+        return
+
+    _owner_token = token
 
     if _scheduler is None:
         _scheduler = create_scheduler()
@@ -547,28 +526,62 @@ async def start_scheduler() -> None:
     if not _scheduler.running:
         _scheduler.start()
         logger.info(
-            "Scheduler started — polling every "
-            f"{POLL_INTERVAL_SECONDS}s, digest at "
-            f"{DIGEST_SCHEDULE_HOUR:02d}:{DIGEST_SCHEDULE_MINUTE:02d}"
+            "Scheduler started (pid %d, host %s) — polling every %ds, digest at %02d:%02d",
+            _owner_pid,
+            _owner_host,
+            POLL_INTERVAL_SECONDS,
+            DIGEST_SCHEDULE_HOUR,
+            DIGEST_SCHEDULE_MINUTE,
         )
+
+        # Keep the lease alive while this process is the owner.
+        _heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
         # Check for any failed jobs on startup and mark them for retry
         await _recover_failed_jobs()
+
+
+def is_scheduler_owner() -> bool:
+    """Return True if this process currently holds the scheduler lease."""
+    owner = get_scheduler_lease_owner()
+    return bool(
+        owner
+        and owner.get("owner_pid") == _owner_pid
+        and _owner_token is not None
+    )
 
 
 async def stop_scheduler() -> None:
     """Gracefully shut down the scheduler.
 
     Called during FastAPI app shutdown. Waits for running jobs to complete
-    (with timeout) before exiting.
+    (with timeout) before exiting. Also cancels the lease heartbeat and
+    releases the ownership lease so another worker can reclaim it on a later
+    start (e.g., the owner being restarted or a new process taking over).
     """
-    global _scheduler
+    global _scheduler, _owner_token, _heartbeat_task
+
+    if _heartbeat_task is not None:
+        _heartbeat_task.cancel()
+        try:
+            await _heartbeat_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        _heartbeat_task = None
 
     if _scheduler is not None and _scheduler.running:
         logger.info("Stopping scheduler...")
         _scheduler.shutdown(wait=True)
         _scheduler = None
         logger.info("Scheduler stopped")
+
+    # Release the ownership lease we hold (only clears if still ours).
+    if _owner_token is not None:
+        try:
+            release_scheduler_lease(_owner_pid, _owner_token)
+        except Exception:
+            logger.warning("Failed to release scheduler ownership lease")
+        _owner_token = None
 
 
 async def _recover_failed_jobs() -> None:
@@ -627,6 +640,12 @@ def get_scheduler_status() -> dict[str, Any]:
         "running": _scheduler is not None and _scheduler.running,
         "jobs": {},
         "locks": dict(_job_status_store),
+        "owner": {
+            "pid": _owner_pid,
+            "host": _owner_host,
+            "is_owner": is_scheduler_owner(),
+            "lease_owner": get_scheduler_lease_owner(),
+        },
     }
 
     if _scheduler is not None:
@@ -644,7 +663,7 @@ def get_scheduler_status() -> dict[str, Any]:
 
 def reset_scheduler() -> None:
     """Reset scheduler state (for testing and manual intervention)."""
-    global _scheduler, _job_status_store
+    global _scheduler, _job_status_store, _owner_token, _heartbeat_task
 
     if _scheduler is not None:
         try:
@@ -655,6 +674,15 @@ def reset_scheduler() -> None:
         _scheduler = None
 
     _job_status_store.clear()
+
+    # Cancel any running heartbeat and clear ownership lease state.
+    if _heartbeat_task is not None:
+        try:
+            _heartbeat_task.cancel()
+        except Exception:
+            pass
+        _heartbeat_task = None
+    _owner_token = None
 
     # Clear job records from database
     from backend.database import get_session
@@ -669,6 +697,9 @@ def reset_scheduler() -> None:
     finally:
         db.close()
 
+    # Release/clear the ownership lease row so tests start isolated.
+    clear_scheduler_lease()
+
     logger.info("Scheduler state reset")
 
 
@@ -677,6 +708,8 @@ __all__ = [
     "start_scheduler",
     "stop_scheduler",
     "create_scheduler",
+    "get_scheduler",
+    "is_scheduler_owner",
     "get_scheduler_status",
     "reset_scheduler",
     "TASK_REGISTRY",
@@ -685,7 +718,7 @@ __all__ = [
     "_create_scheduled_job",
     "calculate_next_retry_delay",
     "MISFIRE_GAP_LIMIT",
+    "OWNER_LEASE_TTL_SECONDS",
     "poll_gmail_service",
     "send_daily_digest",
-    "process_email_notifications",
 ]

@@ -45,7 +45,6 @@ COPY backend/ backend/
 COPY shared/ shared/
 COPY scripts/ scripts/
 COPY main.py ./
-COPY gmail_agent.db ./
 
 # Copy non-Python files
 COPY frontend/dist/ frontend/dist/
@@ -73,5 +72,5 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # Create data directories at runtime
 RUN mkdir -p /app/logs /app/data /app/backups
 
-# Run the application
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+# Run the application (single worker to avoid dual scheduler)
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

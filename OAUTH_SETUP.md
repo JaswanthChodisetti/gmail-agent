@@ -109,4 +109,4 @@ Expected output:
 
 ---
 
-*For WhatsApp/Twilio setup, see [DEPLOY.md](./DEPLOY.md)*
+*For Google Calendar / Tasks reminder setup, see [DEPLOY.md](./DEPLOY.md)*
