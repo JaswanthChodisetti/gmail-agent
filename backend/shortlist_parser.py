@@ -50,7 +50,7 @@ NAME_PATTERNS = [
     r"student.*name",
 ]
 
-# Pattern to match VIT-style roll numbers (e.g., 23BCE7065, 22MCA1001)
+# Pattern to match VIT-style roll numbers (e.g., 23BCE9999, 22MCA1001)
 VIT_ROLL_PATTERN = re.compile(r'\b(\d{2}[A-Z]{2,4}\d{5})\b', re.IGNORECASE)
 
 # Pattern to match any alphanumeric roll number format

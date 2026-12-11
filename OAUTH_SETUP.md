@@ -85,7 +85,7 @@ Expected output:
 ```
 ✅ Token refreshed successfully
 ✅ Gmail access verified!
-   - User ID: your.email@vitapstudent.ac.in
+   - User ID: your.email@yourdomain.com
    - Messages total: NNNN
    - History ID: NNNNN
 ```

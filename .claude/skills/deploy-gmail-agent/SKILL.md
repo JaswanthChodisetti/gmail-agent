@@ -100,7 +100,7 @@ railway up
 curl -L https://fly.io/install.sh | sh
 
 # Launch application
-fly launch --name gmail-agent --image github.com/jaswanth25/gmail-agent
+fly launch --name gmail-agent --image github.com/your-username/gmail-agent
 
 # Set secrets
 fly secrets set GMAIL_OAUTH_CLIENT_ID=your_id
@@ -130,7 +130,6 @@ The application exposes two health endpoints:
   "circuit_breakers": {
     "gemini": {"state": "closed", "failures": 0},
     "gmail": {"state": "closed", "failures": 0},
-    "twilio": {"state": "closed", "failures": 0},
     "database": {"state": "closed", "failures": 0}
   }
 }

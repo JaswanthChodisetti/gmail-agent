@@ -12,7 +12,7 @@ Driven by the FastAPI backend (`scripts/email_processor.py`), not `scripts/proce
 
 - Backend running on `http://localhost:8000`. If not:
   ```bash
-  cd /home/Jaswanth25/gmail_agent && source .env && nohup uvicorn backend.main:app --host 0.0.0.0 --port 8000 > server.log 2>&1 &
+  cd /path/to/gmail_agent && source .env && nohup uvicorn backend.main:app --host 0.0.0.0 --port 8000 > server.log 2>&1 &
   ```
 - OAuth token valid: `python3 test_oauth.py` (prints "Gmail access verified!"). If it fails, the user must run the OAuth flow themselves (`python3 scripts/gmail_oauth.py`) — classifier blocks token/secret commands.
 

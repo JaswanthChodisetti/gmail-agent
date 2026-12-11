@@ -83,7 +83,7 @@ Available backups:
 ==================================================
 Error: .env file not found!
 Copy .env.example to .env and configure your credentials:
-  cp /home/Jaswanth25/gmail_agent/.env.example /home/Jaswanth25/gmail_agent/.env
+  cp /path/to/gmail_agent/.env.example /path/to/gmail_agent/.env
 Then edit .env with your actual values.
 make: *** [Makefile:280: db-backup] Error 1
 ```
@@ -113,9 +113,9 @@ Creating backup with WAL checkpoint...
 ✅ Token stored encrypted at: ./token.json
 🔑 Encryption key stored at: ./.enc_key
 ✅ Gmail access verified!
-   - User ID: jaswanth.23bce7065@vitapstudent.ac.in
-   - Messages total: 7215
-   - History ID: 1932989
+   - User ID: your.email@yourdomain.com
+   - Messages total: NNNN
+   - History ID: NNNNN
 
 ✅ OAuth setup complete! Token is valid and verified.
 ```

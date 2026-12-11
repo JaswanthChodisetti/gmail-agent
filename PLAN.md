@@ -1,4 +1,4 @@
-<!-- /autoplan restore point: "/home/Jaswanth25/.gstack/tmp/autoplan/autoplan-restore-20261123-100931.md" -->
+<!-- /autoplan restore point: "/path/to/.gstack/tmp/autoplan/autoplan-restore-20261123-100931.md" -->
 ## Implementation plan
 # AI Placement Mail Intelligence & WhatsApp Notification Agent - Implementation Plan
 

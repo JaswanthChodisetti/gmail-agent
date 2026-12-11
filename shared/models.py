@@ -167,9 +167,9 @@ class StudentProfileCreate(BaseModel):
         populate_by_name = True
         json_schema_extra = {
             "example": {
-                "name": "Jaswanth",
-                "email": "jaswanth@vitapstudent.ac.in",
-                "roll_number": "23BCE7065",
+                "name": "Sample Student",
+                "email": "sample@student.edu",
+                "roll_number": "23BCE9999",
                 "branch": "CSE",
                 "graduation_year": 2027,
                 "batch": "BATCH-2027",
@@ -202,7 +202,7 @@ class StudentProfileUpdate(BaseModel):
         populate_by_name = True
         json_schema_extra = {
             "example": {
-                "name": "Jaswanth Updated",
+                "name": "Sample Student Updated",
                 "skills": ["Python", "Java", "SQL", "React"],
                 "gpa": 8.7,
             }

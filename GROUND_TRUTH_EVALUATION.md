@@ -55,7 +55,7 @@ tests/data/
 ```
 Pattern: \d{2}[A-Z]{2,4}\d{5}
 Examples: 
-  23BCE7065  - 2023 batch, CSE department
+  23BCE9999  - 2023 batch, CSE department
   24AI00111 - 2024 batch, AI department
   22ECE1234 - 2022 batch, ECE department
 ```

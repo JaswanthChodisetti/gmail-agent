@@ -71,13 +71,13 @@ class TestShortlistExcelWorkflow:
 
         # Data rows - VIT-style USNs
         test_data = [
-            ["23BCE7065", "Jaswanth Reddy", "CSE", 8.5, "Selected"],
-            ["22ECE1234", "Priya Sharma", "ECE", 7.8, "Selected"],
-            ["21MECH5678", "Ramesh Kumar", "MECH", 8.2, "Selected"],
-            ["23IT90123", "Ananya Patel", "IT", 7.5, "Shortlisted"],
-            ["22EEE4567", "Kumar Raj", "EEE", 8.0, "Selected"],
-            ["23CS00123", "Test Student One", "CSE", 8.9, "Shortlisted"],
-            ["24AI00111", "ML Student", "CSE", 9.1, "Selected"],
+            ["23BCE9999", "Sample Student", "CSE", 8.5, "Selected"],
+            ["22ECE1234", "Test Student Two", "ECE", 7.8, "Selected"],
+            ["21MECH5678", "Test Student Three", "MECH", 8.2, "Selected"],
+            ["23IT90123", "Test Student Four", "IT", 7.5, "Shortlisted"],
+            ["22EEE4567", "Test Student Five", "EEE", 8.0, "Selected"],
+            ["23CS00123", "Test Student Six", "CSE", 8.9, "Shortlisted"],
+            ["24AI00111", "Test Student Seven", "CSE", 9.1, "Selected"],
         ]
 
         for idx, row in enumerate(test_data, start=2):
@@ -107,17 +107,17 @@ class TestShortlistExcelWorkflow:
 
         # Verify specific records - use attribute access for dataclass
         roll_numbers = [s.roll_number if hasattr(s, 'roll_number') else s['roll_number'] for s in students]
-        assert "23BCE7065" in roll_numbers
+        assert "23BCE9999" in roll_numbers
         assert "24AI00111" in roll_numbers
 
     def test_parse_csv_valid(self):
         """Test CSV shortlist parsing."""
-        csv_data = b"Roll Number,Name,Department,CGPA,Status\n23BCE7065,Jaswanth Reddy,CSE,8.5,Selected\n22ECE1234,Priya Sharma,ECE,7.8,Shortlisted\n"
+        csv_data = b"Roll Number,Name,Department,CGPA,Status\n23BCE9999,Sample Student,CSE,8.5,Selected\n22ECE1234,Test Student Two,ECE,7.8,Shortlisted\n"
         students = parse_csv(csv_data, "test_shortlist.csv")
         assert isinstance(students, list)
         assert len(students) == 2
         # ShortlistCandidate is a dataclass, use attribute access
-        assert students[0].roll_number == '23BCE7065'
+        assert students[0].roll_number == '23BCE9999'
 
     def test_match_students_with_vit_usn(self):
         """Test student matching extracts VIT-style USNs correctly."""
@@ -125,9 +125,9 @@ class TestShortlistExcelWorkflow:
         # parse_attachment returns dict with 'source_file' key
         parsed_result = {
             "candidates": [
-                {"roll_number": "23BCE7065", "name": "Jaswanth Reddy", "email": "jaswanth@example.com"},
-                {"roll_number": "22ECE1234", "name": "Priya Sharma", "email": "priya@example.com"},
-                {"roll_number": "21MECH5678", "name": "Ramesh Kumar", "email": "ramesh@example.com"},
+                {"roll_number": "23BCE9999", "name": "Sample Student", "email": "sample@example.com"},
+                {"roll_number": "22ECE1234", "name": "Test Student Two", "email": "test2@example.com"},
+                {"roll_number": "21MECH5678", "name": "Test Student Three", "email": "test3@example.com"},
             ],
             "source_file": "test_shortlist.xlsx",
             "total_found": 3
@@ -135,9 +135,9 @@ class TestShortlistExcelWorkflow:
 
         # Student profiles from database
         students = [
-            {"id": 1, "roll_number": "23BCE7065", "name": "Jaswanth Reddy", "email": "jaswanth@vit.edu", "branch": "CSE"},
-            {"id": 2, "roll_number": "22ECE1234", "name": "Priya Sharma", "email": "priya@vit.edu", "branch": "ECE"},
-            {"id": 3, "roll_number": "21MECH5678", "name": "Ramesh Kumar", "email": "ramesh@vit.edu", "branch": "MECH"},
+            {"id": 1, "roll_number": "23BCE9999", "name": "Sample Student", "email": "sample@student.edu", "branch": "CSE"},
+            {"id": 2, "roll_number": "22ECE1234", "name": "Test Student Two", "email": "test2@student.edu", "branch": "ECE"},
+            {"id": 3, "roll_number": "21MECH5678", "name": "Test Student Three", "email": "test3@student.edu", "branch": "MECH"},
         ]
 
         result = match_students(parsed_result, students)
@@ -159,7 +159,7 @@ class TestShortlistExcelWorkflow:
         ws['A1'] = "Roll Number"
         ws['B1'] = "Name"
         ws['C1'] = "Department"
-        ws['A2'] = "23BCE7065"
+        ws['A2'] = "23BCE9999"
         ws['B2'] = "Test Student"
         ws['C2'] = "CSE"
 
@@ -192,7 +192,7 @@ class TestReminderRecoveryWorkflow:
         return {
             "email_id": "test-email-123",
             "placement_company": "TechCorp",
-            "student_id": "23BCE7065",
+            "student_id": "23BCE9999",
             "deadline": (datetime.now() + timedelta(days=7)).isoformat(),
             "reminder_before_hours": 24,
             "channel": "email"
@@ -348,14 +348,14 @@ class TestDatabaseModels:
     def test_student_profile_model(self):
         """Test StudentProfile model structure."""
         profile = StudentProfileModel(
-            roll_number="23BCE7065",
+            roll_number="23BCE9999",
             name="Test Student",
             email="test@example.com",
             branch="CSE",
             gpa=8.5,
             graduation_year=2023
         )
-        assert profile.roll_number == "23BCE7065"
+        assert profile.roll_number == "23BCE9999"
         assert profile.branch == "CSE"
 
     def test_email_model(self):

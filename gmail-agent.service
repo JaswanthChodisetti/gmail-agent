@@ -1,6 +1,6 @@
 [Unit]
 Description=Gmail Agent - AI Placement Mail Intelligence System
-Documentation=https://github.com/Jaswanth25/gmail-agent
+Documentation=https://github.com/your-username/gmail-agent
 After=network.target network-online.target
 Wants=network-online.target
 

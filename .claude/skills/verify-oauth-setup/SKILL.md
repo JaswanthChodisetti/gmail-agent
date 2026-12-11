@@ -33,9 +33,9 @@ python3 scripts/gmail_oauth.py --test
 ✅ Token stored encrypted at: ./token.json
 🔑 Encryption key stored at: ./.enc_key
 ✅ Gmail access verified!
-   - User ID: jaswanth.23bce7065@vitapstudent.ac.in
-   - Messages total: 10090
-   - History ID: 1882075
+   - User ID: your.email@yourdomain.com
+   - Messages total: NNNN
+   - History ID: NNNNN
 ```
 
 ## If it fails
